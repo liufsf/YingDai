@@ -102,20 +102,21 @@ struct YDModeNotice: View {
     let isDemo: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 9) {
-            Image(systemName: isDemo ? "sparkles" : "network")
-                .foregroundStyle(YDTheme.gold)
-            Text(isDemo
-                 ? "演示模式 · 示例资源与进度，不会触发实际下载。"
-                 : "真实服务模式 · 可查库、搜索、解锁并转存到 115；费用以服务端复核为准。")
-                .font(.caption)
-                .foregroundStyle(YDTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
+        // Only the demo banner is meaningful; real mode needs no standing disclaimer.
+        if isDemo {
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(YDTheme.gold)
+                Text("演示模式 · 示例资源与进度，不会触发实际下载。")
+                    .font(.caption)
+                    .foregroundStyle(YDTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(YDTheme.gold.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .combine)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(YDTheme.gold.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
-        .accessibilityElement(children: .combine)
     }
 }
 

@@ -96,7 +96,7 @@ private struct YDLibraryView: View {
 
     private var emptyLibrary: some View {
         VStack(spacing: 18) {
-            YDEmptyState(symbol: "rectangle.stack.badge.plus", title: "给喜欢的电影留个位置", message: "添加片名与来源，建立你的待收清单。\n查库需要你主动操作；真实提交与下载始终关闭。")
+            YDEmptyState(symbol: "rectangle.stack.badge.plus", title: "给喜欢的电影留个位置", message: "添加片名与来源，建立你的待收清单。\n查库需要你主动操作；下载与解锁在搜索页确认。")
             Button { showingAdd = true } label: { Label("收下第一部", systemImage: "plus") }
                 .buttonStyle(YDPrimaryButtonStyle())
             if store.isDemo {
@@ -1130,7 +1130,7 @@ private struct YDSettingsView: View {
             Button("取消", role: .cancel) {}
             Button("切换") { store.isDemo = false }
         } message: {
-            Text("后续查库、搜索和任务读取将连接已配置的服务。真实提交与下载始终关闭；未配置的服务会返回错误。")
+            Text("后续查库、搜索和任务读取将连接已配置的服务；解锁与转存需在搜索页手动确认。未配置的服务会返回错误。")
         }
         .alert("已保存", isPresented: $saved) {
             Button("好", role: .cancel) {}
