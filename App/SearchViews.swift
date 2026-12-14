@@ -690,7 +690,7 @@ struct YDResourceDestinationSheet: View {
         case "unlocking": return "正在解锁 · 请勿重复提交"
         case "unlocked": return "已解锁 · 等待转存"
         case "submitting": return "正在提交转存 · 请勿重复提交"
-        case "accepted": return "转存已受理 · 不代表下载完成"
+        case "accepted": return "已提交转存 · 进度页会自动跟踪"
         case "unlock_unknown": return "解锁结果未知 · 请人工核查"
         case "submit_unknown": return "已解锁，转存结果未知 · 请人工核查"
         default: return status

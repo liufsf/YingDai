@@ -491,7 +491,7 @@ private struct YDProgressView: View {
                         }
                     }
                 }
-                Text("「已受理」只表示服务接收了转存请求，既不等于下载完成，也不等于 Emby 已入库。")
+                Text(submissionFootNote)
                     .font(.caption).foregroundStyle(YDTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -539,6 +539,18 @@ private struct YDProgressView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityAddTraits(.isHeader)
+    }
+
+    /// Footer adapts to reality: an all-succeeded group must not repeat "已受理".
+    private var submissionFootNote: String {
+        let tracked = submissionItems.compactMap { $0.liveOutcome }
+        if !tracked.isEmpty, tracked.allSatisfy({ $0 == "success" }) {
+            return "以上任务已转存成功并落到 115；Emby 是否已入库需在收片页另行确认。"
+        }
+        if tracked.contains("failed") {
+            return "存在转存失败的任务，请到 OneStrm 查看详情；不要为同一任务重复付费。"
+        }
+        return "「已受理」只表示服务接收了转存请求；下载完成与 Emby 入库以服务端为准。"
     }
 
     private func errorLine(_ text: String) -> some View {
@@ -744,8 +756,11 @@ private struct YDSubmissionCard: View {
                 // 115 实时状态：最高优先级，排在目录/阶段之前。
                 YDSubmissionLiveRow(item: item)
                 destinationLine
-                YDBadge(text: ydSubmissionStage(item.status), symbol: "circle.dotted",
-                        color: ydSubmissionNeedsAttention(item.status) ? YDTheme.gold : YDTheme.muted)
+                if !item.hasLiveOutcome {
+                    // 115 已有结论时，进展由实时行表达，不再重复“已受理”。
+                    YDBadge(text: ydSubmissionStage(item.status), symbol: "circle.dotted",
+                            color: ydSubmissionNeedsAttention(item.status) ? YDTheme.gold : YDTheme.muted)
+                }
                 if ydSubmissionNeedsAttention(item.status) {
                     Text("请先人工核查，不要重复提交或重复付费。")
                         .font(.caption2).foregroundStyle(YDTheme.gold)
@@ -787,7 +802,7 @@ private struct YDSubmissionCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }
-        if let message = item.message, !message.isEmpty {
+        if let message = item.message, !message.isEmpty, !item.hidesAcceptedNotice {
             Text(message).font(.caption2).foregroundStyle(YDTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -814,6 +829,18 @@ private struct YDSubmissionCard: View {
 }
 
 // 服务状态到中文阶段文案；未知状态原样显示，不做乐观推断。
+private extension SubmissionSummary {
+    /// Normalised 115 outcome from the gateway: success / failed / running / pending / unknown / nil.
+    var liveOutcome: String? {
+        guard let raw = liveStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty, raw != "unknown" else { return nil }
+        return raw
+    }
+    /// True once 115 has a verdict, so the "已受理" wording must step aside.
+    var hasLiveOutcome: Bool { liveOutcome == "success" || liveOutcome == "failed" }
+    var hidesAcceptedNotice: Bool { liveOutcome == "success" }
+}
+
 private func ydSubmissionStage(_ status: String) -> String {
     let raw = status.trimmingCharacters(in: .whitespacesAndNewlines)
     switch raw.lowercased() {
@@ -1177,7 +1204,7 @@ private struct YDSettingsView: View {
                 }
             }
         } header: { Text("连接诊断 · 各接口独立") } footer: {
-            Text("先保存令牌再测试。仅执行能力查询、查库、搜索与任务读取，不会提交、解锁或下载。某一接口成功不代表其他接口可用。")
+            Text("先保存令牌再测试。测试只执行能力查询、查库、搜索与任务读取，不扣费、不提交；真实解锁与转存需在搜索页二次确认。某一接口成功不代表其他接口可用。")
         }
         .listRowBackground(YDTheme.surface)
     }

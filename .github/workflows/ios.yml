@@ -40,13 +40,13 @@ jobs:
           mkdir -p dist/Payload
           cp -R build/YingDai.xcarchive/Products/Applications/YingDai.app dist/Payload/
           cd dist
-          ditto -c -k --keepParent Payload YingDai-0.5.0-unsigned.ipa
-          shasum -a 256 YingDai-0.5.0-unsigned.ipa > SHA256SUMS
+          ditto -c -k --keepParent Payload YingDai-0.5.1-unsigned.ipa
+          shasum -a 256 YingDai-0.5.1-unsigned.ipa > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: YingDai-0.5.0-unsigned
+          name: YingDai-0.5.1-unsigned
           path: |
-            dist/YingDai-0.5.0-unsigned.ipa
+            dist/YingDai-0.5.1-unsigned.ipa
             dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
         if: always()

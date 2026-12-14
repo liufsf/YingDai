@@ -107,7 +107,7 @@ struct YDModeNotice: View {
                 .foregroundStyle(YDTheme.gold)
             Text(isDemo
                  ? "演示模式 · 示例资源与进度，不会触发实际下载。"
-                 : "真实服务模式 · 仅查库、搜索及读取任务；真实下载与提交始终关闭。")
+                 : "真实服务模式 · 可查库、搜索、解锁并转存到 115；费用以服务端复核为准。")
                 .font(.caption)
                 .foregroundStyle(YDTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
