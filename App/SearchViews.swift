@@ -7,6 +7,8 @@ import Foundation
 struct YDSearchView: View {
     @EnvironmentObject private var store: LibraryStore
     @State private var query: String
+    @State private var kind: MediaKind = .movie        // 电影 / 剧集（分段控件）
+    @State private var season: Int?                    // nil = 全部季（仅剧集有效）
     @State private var recent = Array((UserDefaults.standard.stringArray(forKey: "YD.search.recent") ?? []).prefix(10))
     @State private var candidates: [MediaInfo] = []
     @State private var movie: MediaInfo?
@@ -44,6 +46,7 @@ struct YDSearchView: View {
             YDBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    kindPicker
                     searchBox
                     Label(store.isDemo ? "演示模式 · 示例数据，图片及服务均不联网" : "只读搜索 · 仅保存本地目录，本版本禁止提交",
                           systemImage: store.isDemo ? "sparkles" : "lock.shield")
@@ -57,7 +60,9 @@ struct YDSearchView: View {
                         resourcesSection
                     } else if !candidates.isEmpty { candidateList }
                     else if searched && !searching {
-                        YDEmptyState(symbol: "film", title: "未找到影片", message: "请尝试原名、其他译名或更短的片名。")
+                        YDEmptyState(symbol: kind == .movie ? "film" : "tv",
+                                     title: kind == .movie ? "未找到影片" : "未找到剧集",
+                                     message: "请尝试原名、其他译名或更短的片名。")
                     } else if !searching { recentSection }
                 }
                 .padding(20)
@@ -65,7 +70,7 @@ struct YDSearchView: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .foregroundStyle(YDTheme.text)
-        .navigationTitle("搜索影片")
+        .navigationTitle(kind == .movie ? "搜索影片" : "搜索剧集")
         .navigationBarTitleDisplayMode(.large)
         .ydErrorAlert($error)
         .sheet(item: $selectedResource) { result in
@@ -79,12 +84,23 @@ struct YDSearchView: View {
         .onDisappear { cancelWork() }
     }
 
+    private var kindPicker: some View {
+        Picker("内容类型", selection: kindBinding) {
+            ForEach(MediaKind.allCases) { option in
+                Text(option.label).tag(option)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .accessibilityLabel("内容类型")
+    }
+
     private var searchBox: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("寻找下一场光影。").font(.title2.bold())
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(YDTheme.gold)
-                TextField("片名 / 原名", text: $query)
+                TextField(kind == .movie ? "片名 / 原名" : "剧名 / 原名", text: $query)
                     .focused($focused).submitLabel(.search).autocorrectionDisabled()
                     .onSubmit { search() }
                 if !query.isEmpty {
@@ -93,10 +109,30 @@ struct YDSearchView: View {
                 }
             }
             .padding(14).background(YDTheme.surface, in: RoundedRectangle(cornerRadius: 14))
-            Button(action: search) { Text(searching ? "重新搜索" : "搜索影片") }
+            Button(action: search) { Text(searchButtonTitle) }
                 .buttonStyle(YDPrimaryButtonStyle())
                 .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
+    }
+
+    private var searchButtonTitle: String {
+        if searching { return "重新搜索" }
+        return kind == .movie ? "搜索影片" : "搜索剧集"
+    }
+
+    // 切换电影 / 剧集：取消旧任务并清空候选，绝不把上一个模式的结果留在界面上。
+    private var kindBinding: Binding<MediaKind> {
+        Binding(get: { kind }, set: { next in
+            guard next != kind else { return }
+            kind = next
+            switchKind()
+        })
+    }
+
+    private func switchKind() {
+        season = nil
+        guard !submissionInFlight else { return }  // 提交弹窗进行中不打断（此时界面被弹窗遮挡）
+        reset()
     }
 
     private var recentSection: some View {
@@ -120,16 +156,20 @@ struct YDSearchView: View {
 
     private var candidateList: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("选择正确影片 · \(candidates.count) 部").font(.headline)
+            Text(kind == .movie ? "选择正确影片 · \(candidates.count) 部" : "选择正确剧集 · \(candidates.count) 部")
+                .font(.headline)
             ForEach(candidates) { item in
                 Button { choose(item) } label: {
                     YDCard {
                         HStack(alignment: .top) {
-                            Image(systemName: "film").foregroundStyle(YDTheme.gold)
+                            Image(systemName: isTV(item) ? "tv" : "film").foregroundStyle(YDTheme.gold)
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(item.title).font(.headline)
+                                HStack(spacing: 6) {
+                                    Text(item.title).font(.headline)
+                                    if isTV(item) { YDBadge(text: MediaKind.tv.label) }
+                                }
                                 if let original = item.originalTitle, !original.isEmpty { Text(original).font(.caption) }
-                                Text("\(item.year ?? "年份未知") · TMDB \(item.id)").font(.caption).foregroundStyle(YDTheme.muted)
+                                Text(candidateMeta(item)).font(.caption).foregroundStyle(YDTheme.muted)
                             }
                             Spacer(minLength: 0)
                             Image(systemName: "chevron.right")
@@ -140,14 +180,23 @@ struct YDSearchView: View {
         }
     }
 
+    private func candidateMeta(_ item: MediaInfo) -> String {
+        let year: String
+        if let value = item.year, !value.isEmpty { year = value } else { year = "年份未知" }
+        return isTV(item) ? "首播 \(year) · TMDB \(item.id)" : "\(year) · TMDB \(item.id)"
+    }
+
     private func movieSection(_ item: MediaInfo) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             YDSearchBackdrop(rawURL: item.backdropURL, isDemo: store.isDemo)
             YDSearchMovieInfo(movie: item).id(item.id)
-            if loadingDetails { ProgressView("正在加载影片详情…") }
+            if isTV(item), let seasons = item.seasons, !seasons.isEmpty {
+                seasonSection(item, seasons: seasons)
+            }
+            if loadingDetails { ProgressView(isTV(item) ? "正在加载剧集详情…" : "正在加载影片详情…") }
             if let detailError {
                 Text(detailError).font(.caption).foregroundStyle(YDTheme.muted)
-                Button("重试影片详情") { loadDetails(item) }.tint(YDTheme.gold)
+                Button(isTV(item) ? "重试剧集详情" : "重试影片详情") { loadDetails(item) }.tint(YDTheme.gold)
             }
             HStack(spacing: 12) {
                 Button(saved ? "已收片到本地" : "收片到本地") {
@@ -169,6 +218,54 @@ struct YDSearchView: View {
                     .font(.caption).foregroundStyle(YDTheme.muted)
             }
         }
+    }
+
+    // 剧集专用：选择季（.menu）。切换季即用新的 season 重新加载资源。
+    private func seasonSection(_ item: MediaInfo, seasons: [SeasonInfo]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("选择季", selection: seasonBinding) {
+                Text("全部季").tag(Int?.none)
+                ForEach(seasons) { info in
+                    Text(seasonTitle(info)).tag(Int?.some(info.number))
+                }
+            }
+            .pickerStyle(.menu)
+            .tint(YDTheme.gold)
+            Text(seasonSummary(seasons)).font(.caption).foregroundStyle(YDTheme.muted)
+        }
+        .id(item.id)
+    }
+
+    private var seasonBinding: Binding<Int?> {
+        Binding(get: { season }, set: { next in
+            guard next != season else { return }
+            season = next
+            guard let current = movie, isTV(current) else { return }
+            loadResources(current.id)
+        })
+    }
+
+    private func seasonTitle(_ info: SeasonInfo) -> String {
+        let base: String
+        if let name = info.name, !name.isEmpty { base = name } else { base = "第 \(info.number) 季" }
+        var parts: [String] = []
+        if let episodes = info.episodes { parts.append("\(episodes) 集") }
+        if let year = info.airYear, !year.isEmpty { parts.append(year) }
+        return parts.isEmpty ? base : "\(base)（\(parts.joined(separator: ", "))）"
+    }
+
+    private func seasonSummary(_ seasons: [SeasonInfo]) -> String {
+        let suffix: String
+        if let season { suffix = " · 当前第 \(season) 季，切换后会重新加载该季资源" }
+        else { suffix = " · 当前为全部季，切换后会重新加载该季资源" }
+        return "共 \(seasons.count) 季" + suffix
+    }
+
+    private func isTV(_ item: MediaInfo) -> Bool { (item.kind ?? kind) == .tv }
+
+    private var activeKind: MediaKind {
+        guard let movie else { return kind }
+        return movie.kind ?? kind
     }
 
     private var filteredResources: [SearchResult] {
@@ -196,16 +293,18 @@ struct YDSearchView: View {
                 Text("可用资源").font(.headline)
                 Spacer()
                 if let movie {
-                    Button("刷新资源") { loadResources(movie.id) }.disabled(loadingResources)
+                    Button(activeKind == .tv ? "刷新资源 · \(seasonLabel)" : "刷新资源") { loadResources(movie.id) }
+                        .disabled(loadingResources)
                 }
             }.tint(YDTheme.gold)
             resourceFilters
-            if loadingResources { ProgressView("正在加载资源（不影响影片详情）…") }
-            else if let resourceError {
+            if loadingResources {
+                ProgressView(activeKind == .tv ? "正在加载剧集资源（不影响剧集详情）…" : "正在加载资源（不影响影片详情）…")
+            } else if let resourceError {
                 Text(resourceError).font(.subheadline).foregroundStyle(YDTheme.muted)
                 Button("单独重试资源") { if let movie { loadResources(movie.id) } }.tint(YDTheme.gold)
             } else if filteredResources.isEmpty {
-                Text(resources.isEmpty ? "该影片暂无可用资源。TMDB 影片候选不是下载资源。" : "没有符合筛选条件的资源，可调整筛选。")
+                Text(resources.isEmpty ? emptyResourceText : "没有符合筛选条件的资源，可调整筛选。")
                     .font(.subheadline).foregroundStyle(YDTheme.muted)
             } else {
                 Text("\(filteredResources.count) / \(resources.count) 个版本").font(.caption).foregroundStyle(YDTheme.muted)
@@ -216,6 +315,14 @@ struct YDSearchView: View {
                 }
             }
         }
+    }
+
+    private var seasonLabel: String { season.map { "第 \($0) 季" } ?? "全部季" }
+
+    private var emptyResourceText: String {
+        activeKind == .tv
+            ? "该剧集暂无可用资源（\(seasonLabel)）。TMDB 剧集候选不是下载资源。"
+            : "该影片暂无可用资源。TMDB 影片候选不是下载资源。"
     }
 
     private var resourceFilters: some View {
@@ -238,16 +345,18 @@ struct YDSearchView: View {
         recent.removeAll { $0.caseInsensitiveCompare(text) == .orderedSame }
         recent.insert(text, at: 0); recent = Array(recent.prefix(10))
         UserDefaults.standard.set(recent, forKey: "YD.search.recent")
-        let token = generation, demo = store.isDemo
+        let token = generation, demo = store.isDemo, mode = kind
         candidateTask = Task {
             defer { if generation == token { searching = false } }
             do {
-                let found = try await store.movieCandidates(text)
-                guard valid(token, demo) else { return }
+                let found: [MediaInfo]
+                if mode == .movie { found = try await store.movieCandidates(text) }
+                else { found = try await store.tvCandidates(text) }
+                guard valid(token, demo), kind == mode else { return }
                 candidates = found; searched = true
                 if found.count == 1, let first = found.first { choose(first) }
             } catch {
-                guard valid(token, demo) else { return }
+                guard valid(token, demo), kind == mode else { return }
                 self.error = YDSearchFormat.message(error)
             }
         }
@@ -256,18 +365,23 @@ struct YDSearchView: View {
     private func choose(_ item: MediaInfo) {
         cancelWork(); movie = item; resources = []; checked = nil; saved = false
         detailError = nil; resourceError = nil; notice = nil
+        season = nil  // 新打开的内容默认「全部季」，避免沿用上一条目的季
         loadDetails(item); loadResources(item.id)
     }
 
     private func loadDetails(_ item: MediaInfo) {
         detailTask?.cancel(); loadingDetails = true; detailError = nil
-        let token = generation, demo = store.isDemo
+        let token = generation, demo = store.isDemo, mode = item.kind ?? kind
         detailTask = Task {
             defer { if valid(token, demo), movie?.id == item.id { loadingDetails = false } }
             do {
-                let details = try await store.movieDetails(item.id)
+                let details: MediaInfo
+                if mode == .movie { details = try await store.movieDetails(item.id) }
+                else { details = try await store.tvDetails(item.id) }
                 guard valid(token, demo), movie?.id == item.id else { return }
-                guard details.id == item.id else { throw AppError.message("影片详情 TMDB ID 不一致，已拒绝展示") }
+                guard details.id == item.id else {
+                    throw AppError.message(mode == .movie ? "影片详情 TMDB ID 不一致，已拒绝展示" : "剧集详情 TMDB ID 不一致，已拒绝展示")
+                }
                 movie = details
             } catch {
                 guard valid(token, demo), movie?.id == item.id else { return }
@@ -279,12 +393,17 @@ struct YDSearchView: View {
     private func loadResources(_ id: Int) {
         resourceTask?.cancel(); resourceGeneration = UUID()
         let resourceToken = resourceGeneration, token = generation, demo = store.isDemo
+        let mode = activeKind
+        let seasonValue: Int? = mode == .tv ? season : nil
         loadingResources = true; resourceError = nil; resources = []
         resourceTask = Task {
             defer { if valid(token, demo), resourceToken == resourceGeneration { loadingResources = false } }
             do {
-                let found = try await store.movieResources(id)
-                guard valid(token, demo), resourceToken == resourceGeneration, movie?.id == id else { return }
+                let found: [SearchResult]
+                if mode == .movie { found = try await store.movieResources(id) }
+                else { found = try await store.tvResources(id, season: seasonValue) }
+                guard valid(token, demo), resourceToken == resourceGeneration,
+                      movie?.id == id, mode == .movie || season == seasonValue else { return }
                 resources = found
             } catch {
                 guard valid(token, demo), resourceToken == resourceGeneration, movie?.id == id else { return }
@@ -323,14 +442,14 @@ struct YDSearchView: View {
     }
 
     private func backToCandidates() {
-        cancelWork(); movie = nil; resources = []; selectedResource = nil; notice = nil
+        cancelWork(); movie = nil; resources = []; selectedResource = nil; notice = nil; season = nil
     }
 
     private func reset() {
         guard !submissionInFlight else { return }  // Never drop a sheet mid-submit.
         cancelWork(); candidates = []; movie = nil; resources = []; searched = false
         selectedResource = nil; error = nil; notice = nil; checked = nil; saved = false
-        detailError = nil; resourceError = nil
+        detailError = nil; resourceError = nil; season = nil
     }
 }
 

@@ -8,6 +8,7 @@ struct Movie: Identifiable, Codable {
     var addedAt = Date()
     var isInLibrary: Bool? = nil
     var accent: Int = 0
+    var kind: MediaKind? = nil
     var tmdbID: Int? = nil
     var backdropURL: String? = nil
     var posterURL: String? = nil
@@ -34,6 +35,18 @@ struct SearchResult: Identifiable, Codable {
     var unlockPoints: Double? = nil
     var sizeGiB: Double? = nil
 }
+enum MediaKind: String, Codable, CaseIterable, Identifiable {
+    case movie, tv
+    var id: String { rawValue }
+    var label: String { self == .movie ? "电影" : "剧集" }
+}
+struct SeasonInfo: Identifiable, Codable, Hashable {
+    let number: Int
+    var name: String? = nil
+    var episodes: Int? = nil
+    var airYear: String? = nil
+    var id: Int { number }
+}
 struct MediaInfo: Identifiable, Codable, Hashable {
     let id: Int
     let title: String
@@ -45,6 +58,18 @@ struct MediaInfo: Identifiable, Codable, Hashable {
     var rating: Double? = nil
     var runtime: Int? = nil
     var genres: [String]? = nil
+    var kind: MediaKind? = nil
+    var seasons: [SeasonInfo]? = nil
+}
+struct SubmissionSummary: Identifiable, Codable {
+    let taskId: String
+    let status: String
+    let title: String
+    let destination: SaveDestination
+    var chargedPoints: Double? = nil
+    var remoteTaskId: String? = nil
+    var message: String? = nil
+    var id: String { taskId }
 }
 struct GatewayCapabilities: Codable {
     let library: Bool

@@ -129,9 +129,10 @@ import Combine
     func saveMedia(_ media: MediaInfo) throws {
         guard !isDemo else { throw AppError.message("演示资料不会写入真实收藏片单") }
         guard storageReadable else { throw AppError.message("原始数据读取异常，禁止覆盖片单") }
-        guard !movies.contains(where: { $0.tmdbID == media.id }) else { throw AppError.message("这部影片已在影袋中") }
+        guard !movies.contains(where: { $0.tmdbID == media.id && ($0.kind ?? .movie) == (media.kind ?? .movie) }) else { throw AppError.message("这部影片已在影袋中") }
         var next = movies
-        next.insert(Movie(title: media.title, source: "https://www.themoviedb.org/movie/\(media.id)", accent: movies.count % 4, tmdbID: media.id, backdropURL: media.backdropURL, posterURL: media.posterURL), at: 0)
+        let kind = media.kind ?? .movie
+        next.insert(Movie(title: media.title, source: "https://www.themoviedb.org/\(kind.rawValue)/\(media.id)", kind: kind, tmdbID: media.id, backdropURL: media.backdropURL, posterURL: media.posterURL), at: 0)
         try JSONEncoder().encode(next).write(to: movieFile, options: [.atomic, .completeFileProtection])
         movies = next
     }
@@ -152,6 +153,22 @@ import Combine
         guard !isDemo else { throw AppError.message("演示模式不查询真实任务") }
         return try await APIClient(settings: settings).submissionStatus(id)
     }
+    func submissions() async throws -> [SubmissionSummary] {
+        guard !isDemo else { throw AppError.message("演示模式不查询真实提交") }
+        return try await APIClient(settings: settings).submissions()
+    }
+    func tvCandidates(_ query: String) async throws -> [MediaInfo] {
+        if isDemo { return [Self.demoTV] }
+        return try await APIClient(settings: settings).tvSearch(query)
+    }
+    func tvDetails(_ id: Int) async throws -> MediaInfo {
+        if isDemo { return Self.demoTV }
+        return try await APIClient(settings: settings).tvDetails(id)
+    }
+    func tvResources(_ id: Int, season: Int?) async throws -> [SearchResult] {
+        if isDemo { return try await movieResources(id) }
+        return try await APIClient(settings: settings).tvResources(id, season: season)
+    }
     func connectionReport() async -> [String] {
         guard !isDemo else { return ["演示模式：未连接真实服务"] }
         let api = APIClient(settings: settings)
@@ -166,6 +183,7 @@ import Combine
         catch { report.append("影片搜索失败：\(error.localizedDescription)") }
         return report
     }
+    private static let demoTV = MediaInfo(id: 1396, title: "绝命毒师（演示）", originalTitle: "Breaking Bad", year: "2008", overview: "界面演示用的剧集资料，用于预览季选择与剧集资源，不会请求网络或提交下载。", kind: .tv, seasons: [SeasonInfo(number: 1, name: "第 1 季", episodes: 7, airYear: "2008"), SeasonInfo(number: 2, name: "第 2 季", episodes: 13, airYear: "2009")])
     private static let demoMedia = MediaInfo(id: 157336, title: "星际穿越（演示）", originalTitle: "Interstellar", year: "2014", overview: "这是一份界面演示资料，用于预览横向封面、影片简介和资源筛选，不会请求网络或提交下载。真实电影资料将在关闭演示并连接网关后获取。", rating: nil, runtime: nil, genres: ["演示"])
     private struct SharedDraft: Codable { let title: String; let source: String }
     private static let demoTasks = [

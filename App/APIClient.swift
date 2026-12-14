@@ -75,6 +75,19 @@ struct APIClient {
     func submissionStatus(_ id: String) async throws -> SubmissionReceipt {
         try await gateway(path: ["v1", "submissions", id])
     }
+    func submissions() async throws -> [SubmissionSummary] {
+        try await gateway(path: ["v1", "submissions"])
+    }
+    func tvSearch(_ query: String) async throws -> [MediaInfo] {
+        try await gateway(path: ["v1", "tv", "search"], query: [.init(name: "q", value: query)])
+    }
+    func tvDetails(_ id: Int) async throws -> MediaInfo {
+        try await gateway(path: ["v1", "tv", String(id)])
+    }
+    func tvResources(_ id: Int, season: Int?) async throws -> [SearchResult] {
+        let query = season.map { [URLQueryItem(name: "season", value: String($0))] } ?? []
+        return try await gateway(path: ["v1", "tv", String(id), "resources"], query: query)
+    }
     func submit(resourceID: String) async throws -> DownloadTask {
         throw AppError.message("真实下载尚未启用。本次只保存目录选择，不会解锁、扣积分或提交任务。")
     }

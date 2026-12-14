@@ -329,76 +329,353 @@ private struct YDProgressView: View {
     @EnvironmentObject var store: LibraryStore
     @State private var isRefreshing = false
     @State private var hasLoaded = false
+    // 影袋提交（本机网关 /v1/submissions），与 OneStrm 订阅任务相互独立。
+    @State private var submissionItems: [SubmissionSummary] = []
+    @State private var submissionsLoaded = false
+    @State private var submissionsError: String?
+    @State private var refreshingSubmissionIDs: Set<String> = []
+    @State private var submissionCardErrors: [String: String] = [:]
+    // Token 化，避免旧请求覆盖新数据。
+    @State private var generation = UUID()
 
     var body: some View {
         ZStack {
             YDBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 9) {
-                        Text("每一份期待，都有回响。")
-                            .font(.title2.weight(.bold)).foregroundStyle(YDTheme.text)
-                        Text("\(store.tasks.count) 个任务 · 状态以服务返回为准")
-                            .font(.subheadline).foregroundStyle(YDTheme.muted)
-                    }
+                    header
                     YDModeNotice(isDemo: store.isDemo)
-                    if store.tasks.isEmpty {
-                        YDEmptyState(symbol: "tray", title: "还没有任务", message: "这里只读展示服务已有任务，不会创建下载。\n下拉刷新或点击右上角获取最新状态。")
-                        if store.isDemo {
-                            YDTaskRow(title: "星际漫游 · 进度样式预览", status: "演示中 · 非真实下载",
-                                      progress: 0.62, isDemo: true, phase: "downloading",
-                                      progressKnown: true, embyConfirmed: false)
-                            Text("此卡片仅用于预览界面，不是实际任务。")
-                                .font(.caption2).foregroundStyle(YDTheme.muted)
-                        }
-                    } else {
-                        LazyVStack(spacing: 14) {
-                            ForEach(store.tasks) { task in
-                                YDTaskRow(title: task.title, status: task.status,
-                                          progress: task.progress, isDemo: store.isDemo,
-                                          phase: task.phase, progressKnown: task.progressKnown,
-                                          embyConfirmed: task.embyConfirmed)
-                            }
-                        }
-                    }
-                    if let error = store.lastError {
-                        Label("最近请求失败；以下状态可能是上次保留的快照。\n\(error)", systemImage: "exclamationmark.circle")
-                            .font(.caption).foregroundStyle(YDTheme.gold)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Text("影袋不会凭空推进进度。真实模式仅展示服务提供的任务；演示模式不会实际下载。")
-                        .font(.caption).foregroundStyle(YDTheme.muted)
+                    submissionGroup
+                    subscriptionGroup
+                    footerNotes
                 }
                 .padding(20)
             }
-            .refreshable { await refresh() }
+            .refreshable { await refreshAll() }
         }
         .navigationTitle("进度")
         .task {
             guard !hasLoaded else { return }
             hasLoaded = true
-            await refresh()
+            await refreshAll()
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    Task { await refresh() }
+                    Task { await refreshAll() }
                 } label: {
                     if isRefreshing { ProgressView().tint(YDTheme.gold) }
                     else { Image(systemName: "arrow.clockwise") }
                 }
                 .disabled(isRefreshing)
-                .accessibilityLabel("刷新任务进度")
+                .accessibilityLabel("刷新影袋提交与订阅任务")
+            }
+        }
+        .onChange(of: store.isDemo) { _, _ in
+            // 模式切换：丢弃旧来源的数据，避免把真实记录当演示、或反之。
+            generation = UUID()
+            submissionItems = []
+            submissionsLoaded = false
+            submissionsError = nil
+            submissionCardErrors = [:]
+            refreshingSubmissionIDs = []
+            isRefreshing = false
+            Task { await refreshAll() }
+        }
+        .onDisappear {
+            // 页面消失后不保留加载态，也不接受旧请求回写。
+            generation = UUID()
+            isRefreshing = false
+            refreshingSubmissionIDs = []
+        }
+    }
+
+    // MARK: - 头部
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("每一份期待，都有回响。")
+                .font(.title2.weight(.bold)).foregroundStyle(YDTheme.text)
+            Text(countSummary)
+                .font(.subheadline).foregroundStyle(YDTheme.muted)
+            Text("状态以服务返回为准；进度只读，影袋不会凭空推进。")
+                .font(.caption).foregroundStyle(YDTheme.muted)
+        }
+    }
+
+    private var countSummary: String {
+        if store.isDemo { return "演示模式 · 影袋提交不查询真实数据 · OneStrm 订阅 \(store.tasks.count) 条示例" }
+        return "影袋提交 \(submissionItems.count) 条 · OneStrm 订阅 \(store.tasks.count) 条"
+    }
+
+    // MARK: - 第一组：影袋提交
+
+    private var submissionGroup: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader("影袋提交", detail: "你自己的解锁 / 转存记录，来源与本机网关独立于 OneStrm 订阅")
+            if store.isDemo {
+                YDEmptyState(symbol: "sparkles", title: "演示模式不查询真实提交",
+                             message: "关闭演示模式并配置网关后，这里会显示你提交过的任务。")
+            } else {
+                if let submissionsError {
+                    errorLine(submissionsError)
+                }
+                if submissionItems.isEmpty {
+                    YDEmptyState(symbol: "tray", title: submissionsLoaded ? "还没有影袋提交记录" : "暂时读不到影袋提交",
+                                 message: submissionsError == nil
+                                     ? "提交解锁后会出现在这里。这里只读取服务记录，不会创建下载。"
+                                     : "网络或网关异常。已保留上次内容；下拉刷新可重试。")
+                } else {
+                    LazyVStack(spacing: 14) {
+                        ForEach(submissionItems) { item in
+                            YDSubmissionCard(item: item,
+                                             isRefreshing: refreshingSubmissionIDs.contains(item.taskId),
+                                             errorText: submissionCardErrors[item.taskId],
+                                             onRefresh: { Task { await refreshSubmission(item.taskId) } })
+                        }
+                    }
+                }
+                Text("「已受理」只表示服务接收了转存请求，既不等于下载完成，也不等于 Emby 已入库。")
+                    .font(.caption).foregroundStyle(YDTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
-    private func refresh() async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
-        await store.refresh()
+    // MARK: - 第二组：OneStrm 订阅
+
+    private var subscriptionGroup: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader("OneStrm 订阅", detail: "由 OneStrm 侧创建的订阅任务；影袋只读展示阶段信息")
+            if store.tasks.isEmpty {
+                YDEmptyState(symbol: "tray", title: "还没有订阅任务",
+                             message: "这里只读展示服务已有任务，不会创建下载。\n下拉刷新或点击右上角获取最新状态。")
+                if store.isDemo {
+                    YDTaskRow(title: "星际漫游 · 进度样式预览", status: "演示中 · 非真实下载",
+                              progress: 0.62, isDemo: true, phase: "downloading",
+                              progressKnown: true, embyConfirmed: false)
+                    Text("此卡片仅用于预览界面，不是实际任务。")
+                        .font(.caption2).foregroundStyle(YDTheme.muted)
+                }
+            } else {
+                LazyVStack(spacing: 14) {
+                    ForEach(store.tasks) { task in
+                        YDTaskRow(title: task.title, status: task.status,
+                                  progress: task.progress, isDemo: store.isDemo,
+                                  phase: task.phase, progressKnown: task.progressKnown,
+                                  embyConfirmed: task.embyConfirmed)
+                    }
+                }
+            }
+            if let error = store.lastError {
+                errorLine("最近请求失败；以下状态可能是上次保留的快照。\n\(error)")
+            }
+        }
     }
+
+    // MARK: - 辅助视图
+
+    private func sectionHeader(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.headline).foregroundStyle(YDTheme.text)
+            Text(detail).font(.caption).foregroundStyle(YDTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    private func errorLine(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.circle")
+            .font(.caption).foregroundStyle(YDTheme.gold)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var footerNotes: some View {
+        Text("影袋不会凭空推进进度。真实模式仅展示服务提供的任务；演示模式不会实际下载。115 不提供下载百分比，因此这里不显示百分比。")
+            .font(.caption).foregroundStyle(YDTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: - 加载
+
+    private func refreshAll() async {
+        guard !isRefreshing else { return }
+        let token = UUID()
+        generation = token
+        isRefreshing = true
+        defer { if generation == token { isRefreshing = false } }
+        // 两组相互独立：订阅失败只写 store.lastError，不会清空影袋提交。
+        await store.refresh()
+        guard token == generation else { return }
+        await loadSubmissions(token: token)
+    }
+
+    private func loadSubmissions(token: UUID) async {
+        guard !store.isDemo else {
+            submissionItems = []
+            submissionsLoaded = false
+            submissionsError = nil
+            submissionCardErrors = [:]
+            return
+        }
+        let demoAtStart = store.isDemo
+        do {
+            let items = try await store.submissions()
+            guard token == generation, !store.isDemo, demoAtStart == store.isDemo else { return }
+            submissionItems = items
+            submissionsLoaded = true
+            submissionsError = nil
+            // 已消失的卡片错误不再保留。
+            submissionCardErrors = submissionCardErrors.filter { entry in
+                items.contains { $0.taskId == entry.key }
+            }
+        } catch {
+            guard token == generation, !store.isDemo, demoAtStart == store.isDemo else { return }
+            // 失败只提示，不清空列表。
+            submissionsError = "影袋提交读取失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func refreshSubmission(_ id: String) async {
+        guard !store.isDemo, !refreshingSubmissionIDs.contains(id) else { return }
+        refreshingSubmissionIDs.insert(id)
+        let token = generation
+        defer { refreshingSubmissionIDs.remove(id) }
+        do {
+            let receipt = try await store.submissionStatus(id)
+            guard token == generation, !store.isDemo else { return }
+            apply(receipt, fallbackID: id)
+            submissionCardErrors[id] = nil
+        } catch {
+            guard token == generation, !store.isDemo else { return }
+            // 保留旧数据，只在该卡片上提示。
+            submissionCardErrors[id] = "刷新失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func apply(_ receipt: SubmissionReceipt, fallbackID: String) {
+        let index = submissionItems.firstIndex(where: { $0.taskId == receipt.taskId })
+            ?? submissionItems.firstIndex(where: { $0.taskId == fallbackID })
+        guard let index else { return }
+        let old = submissionItems[index]
+        var next = submissionItems
+        next[index] = SubmissionSummary(
+            taskId: old.taskId,
+            status: receipt.status,
+            title: receipt.title.isEmpty ? old.title : receipt.title,
+            destination: receipt.destination.path.isEmpty ? old.destination : receipt.destination,
+            chargedPoints: receipt.chargedPoints ?? old.chargedPoints,
+            remoteTaskId: receipt.remoteTaskId ?? old.remoteTaskId,
+            message: receipt.message ?? old.message)
+        submissionItems = next
+    }
+}
+
+private struct YDSubmissionCard: View {
+    let item: SubmissionSummary
+    let isRefreshing: Bool
+    let errorText: String?
+    let onRefresh: () -> Void
+
+    var body: some View {
+        YDCard {
+            VStack(alignment: .leading, spacing: 10) {
+                heading
+                destinationLine
+                YDBadge(text: ydSubmissionStage(item.status), symbol: "circle.dotted",
+                        color: ydSubmissionNeedsAttention(item.status) ? YDTheme.gold : YDTheme.muted)
+                if ydSubmissionNeedsAttention(item.status) {
+                    Text("请先人工核查，不要重复提交或重复付费。")
+                        .font(.caption2).foregroundStyle(YDTheme.gold)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                detailLines
+                refreshButton
+            }
+        }
+    }
+
+    private var heading: some View {
+        Text(item.title.isEmpty ? "未命名任务" : item.title)
+            .font(.headline).foregroundStyle(YDTheme.text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var destinationLine: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(item.destination.label.isEmpty ? "未指定目录" : item.destination.label)
+                .font(.subheadline.weight(.semibold)).foregroundStyle(YDTheme.text)
+            if !item.destination.path.isEmpty {
+                Text(item.destination.path)
+                    .font(.caption.monospaced()).foregroundStyle(YDTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    @ViewBuilder private var detailLines: some View {
+        if let charged = item.chargedPoints, charged > 0 {
+            Label("已扣 \(ydPointsText(charged)) 积分", systemImage: "creditcard")
+                .font(.caption).foregroundStyle(YDTheme.muted)
+        }
+        if let remote = item.remoteTaskId, !remote.isEmpty {
+            Label("115 任务：\(remote)", systemImage: "number")
+                .font(.caption2).foregroundStyle(YDTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        if let message = item.message, !message.isEmpty {
+            Text(message).font(.caption2).foregroundStyle(YDTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if let errorText {
+            Label(errorText, systemImage: "exclamationmark.circle")
+                .font(.caption2).foregroundStyle(YDTheme.gold)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var refreshButton: some View {
+        Button(action: onRefresh) {
+            HStack(spacing: 8) {
+                if isRefreshing { ProgressView().tint(YDTheme.gold) }
+                Text(isRefreshing ? "正在刷新状态…" : "刷新状态")
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .tint(YDTheme.gold)
+        .buttonStyle(.bordered)
+        .disabled(isRefreshing)
+        .accessibilityLabel(isRefreshing ? "正在刷新任务状态" : "刷新任务状态")
+    }
+}
+
+// 服务状态到中文阶段文案；未知状态原样显示，不做乐观推断。
+private func ydSubmissionStage(_ status: String) -> String {
+    let raw = status.trimmingCharacters(in: .whitespacesAndNewlines)
+    switch raw.lowercased() {
+    case "unlocking": return "正在解锁 · 请勿重复提交"
+    case "unlocked": return "已解锁 · 待转存"
+    case "submitting": return "正在提交转存 · 请勿重复提交"
+    case "accepted": return "已受理 · 不代表下载完成"
+    case "unlock_unknown": return "解锁结果未知 · 请人工核查"
+    case "submit_unknown": return "已解锁但转存结果未知 · 请人工核查"
+    default: return raw.isEmpty ? "状态未知" : raw
+    }
+}
+
+private func ydSubmissionNeedsAttention(_ status: String) -> Bool {
+    let raw = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return raw == "unlock_unknown" || raw == "submit_unknown" || raw.hasSuffix("_unknown")
+}
+
+private func ydPointsText(_ value: Double) -> String {
+    guard value.isFinite, value > 0 else { return "0" }
+    let rounded = (value * 100).rounded() / 100
+    guard rounded < 1_000_000, rounded == rounded.rounded() else { return String(rounded) }
+    return String(Int(rounded))
 }
 
 private struct YDTaskRow: View {
