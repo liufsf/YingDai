@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - name: Select Xcode 26 for native Liquid Glass
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
       - name: Install XcodeGen
         run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Generate Xcode project
@@ -40,13 +42,13 @@ jobs:
           mkdir -p dist/Payload
           cp -R build/YingDai.xcarchive/Products/Applications/YingDai.app dist/Payload/
           cd dist
-          ditto -c -k --keepParent Payload YingDai-0.6.4-unsigned.ipa
-          shasum -a 256 YingDai-0.6.4-unsigned.ipa > SHA256SUMS
+          ditto -c -k --keepParent Payload YingDai-0.6.5-unsigned.ipa
+          shasum -a 256 YingDai-0.6.5-unsigned.ipa > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: YingDai-0.6.4-unsigned
+          name: YingDai-0.6.5-unsigned
           path: |
-            dist/YingDai-0.6.4-unsigned.ipa
+            dist/YingDai-0.6.5-unsigned.ipa
             dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
         if: always()

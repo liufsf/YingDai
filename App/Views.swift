@@ -16,8 +16,9 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "slider.horizontal.3") }
         }
         .tint(YDTheme.gold)
-        .toolbarBackground(YDTheme.background, for: .tabBar)
-        .toolbarBackground(.visible, for: .tabBar)
+        // Use the system tab bar material. With the iOS 26 SDK this is
+        // native Liquid Glass; older systems keep their standard tab bar.
+        .toolbarBackground(.automatic, for: .tabBar)
         .safeAreaInset(edge: .top, spacing: 0) {
             if let error = store.lastError {
                 HStack(alignment: .top, spacing: 10) {
