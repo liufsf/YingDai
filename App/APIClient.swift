@@ -56,10 +56,12 @@ struct APIClient {
                        token: KeychainStore.read("gatewayToken"), header: "Authorization")
     }
     func submit(resourceID: String) async throws -> DownloadTask {
-        struct Body: Encodable { let resourceId: String }
-        let body = try JSONEncoder().encode(Body(resourceId: resourceID))
-        return try await send(endpoint(settings.gatewayURL, path: ["v1", "tasks"]),
-                              token: KeychainStore.read("gatewayToken"), header: "Authorization", method: "POST", body: body)
+        throw AppError.message("真实下载尚未启用。本次只保存目录选择，不会解锁、扣积分或提交任务。")
+    }
+    func checkMedia(id: Int) async throws -> Bool {
+        struct Result: Decodable { let exists: Bool }
+        let result: Result = try await gateway(path: ["v1", "library"], query: [.init(name: "tmdb_id", value: String(id))])
+        return result.exists
     }
     func checkLibrary(title: String) async throws -> Bool {
         let userID = settings.embyUserID.trimmingCharacters(in: .whitespacesAndNewlines)

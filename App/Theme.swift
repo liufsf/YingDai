@@ -1,15 +1,38 @@
 import SwiftUI
 
-// iOS 17+ · All artwork is generated locally; no remote poster requests.
+import UIKit
+
+// iOS 17+ · Deep ocean at night, warm paper by day.
 enum YDTheme {
-    static let background = Color(red: 0.035, green: 0.065, blue: 0.115)
-    static let surface = Color(red: 0.065, green: 0.105, blue: 0.170)
-    static let elevated = Color(red: 0.090, green: 0.140, blue: 0.215)
-    static let gold = Color(red: 0.98, green: 0.77, blue: 0.36)
-    static let text = Color(red: 0.94, green: 0.95, blue: 0.97)
-    static let muted = Color(red: 0.60, green: 0.67, blue: 0.76)
-    static let line = Color.white.opacity(0.08)
-    static let success = Color(red: 0.45, green: 0.79, blue: 0.67)
+    private static func adaptive(_ light: UIColor, _ dark: UIColor) -> Color {
+        Color(UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light })
+    }
+
+    static let background = adaptive(
+        UIColor(red: 0.975, green: 0.965, blue: 0.945, alpha: 1),
+        UIColor(red: 0.035, green: 0.065, blue: 0.115, alpha: 1))
+    static let surface = adaptive(
+        UIColor(red: 1, green: 0.995, blue: 0.980, alpha: 1),
+        UIColor(red: 0.065, green: 0.105, blue: 0.170, alpha: 1))
+    static let elevated = adaptive(
+        UIColor(red: 0.940, green: 0.925, blue: 0.895, alpha: 1),
+        UIColor(red: 0.090, green: 0.140, blue: 0.215, alpha: 1))
+    // Dark amber maintains text/icon contrast against warm light surfaces.
+    static let gold = adaptive(
+        UIColor(red: 0.49, green: 0.30, blue: 0.055, alpha: 1),
+        UIColor(red: 0.98, green: 0.77, blue: 0.36, alpha: 1))
+    static let text = adaptive(
+        UIColor(red: 0.10, green: 0.16, blue: 0.22, alpha: 1),
+        UIColor(red: 0.94, green: 0.95, blue: 0.97, alpha: 1))
+    static let muted = adaptive(
+        UIColor(red: 0.37, green: 0.40, blue: 0.43, alpha: 1),
+        UIColor(red: 0.60, green: 0.67, blue: 0.76, alpha: 1))
+    static let line = adaptive(
+        UIColor(red: 0.15, green: 0.20, blue: 0.25, alpha: 0.12),
+        UIColor(white: 1, alpha: 0.08))
+    static let success = adaptive(
+        UIColor(red: 0.13, green: 0.40, blue: 0.31, alpha: 1),
+        UIColor(red: 0.45, green: 0.79, blue: 0.67, alpha: 1))
 
     static let posterPalettes: [[Color]] = [
         [Color(red: 0.22, green: 0.40, blue: 0.49), Color(red: 0.07, green: 0.13, blue: 0.24)],
@@ -17,6 +40,18 @@ enum YDTheme {
         [Color(red: 0.32, green: 0.35, blue: 0.54), Color(red: 0.10, green: 0.12, blue: 0.25)],
         [Color(red: 0.25, green: 0.44, blue: 0.37), Color(red: 0.07, green: 0.16, blue: 0.19)]
     ]
+}
+
+// Never load arbitrary source links as artwork or send credentials with image requests.
+enum YDArtworkURL {
+    static func trusted(_ value: String?) -> URL? {
+        guard let value, let url = URL(string: value),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "image.tmdb.org",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443 else { return nil }
+        return url
+    }
 }
 
 struct YDBackground: View {
@@ -72,7 +107,7 @@ struct YDModeNotice: View {
                 .foregroundStyle(YDTheme.gold)
             Text(isDemo
                  ? "演示模式 · 示例资源与进度，不会触发实际下载。"
-                 : "真实服务模式 · 查库、搜索及提交将使用你配置的服务。")
+                 : "真实服务模式 · 仅查库、搜索及读取任务；真实下载与提交始终关闭。")
                 .font(.caption)
                 .foregroundStyle(YDTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -113,6 +148,30 @@ struct YDPoster: View {
     let accent: Int
     var isDemo = false
     var large = false
+    var posterURL: String? = nil
+
+    var body: some View {
+        Group {
+            if let url = YDArtworkURL.trusted(posterURL) {
+                GeometryReader { proxy in
+                    AsyncImage(url: url) { phase in
+                        if let image = phase.image {
+                            image.resizable().scaledToFill()
+                                .frame(width: proxy.size.width, height: proxy.size.height)
+                                .clipped()
+                                .accessibilityLabel("\(title)，TMDB 海报")
+                        } else {
+                            placeholder
+                        }
+                    }
+                }
+                .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: large ? 22 : 15))
+            } else {
+                placeholder
+            }
+        }
+    }
 
     private var palette: [Color] {
         let count = YDTheme.posterPalettes.count
@@ -120,7 +179,7 @@ struct YDPoster: View {
         return YDTheme.posterPalettes[((accent % count) + count) % count]
     }
 
-    var body: some View {
+    private var placeholder: some View {
         ZStack {
             LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing)
             GeometryReader { proxy in

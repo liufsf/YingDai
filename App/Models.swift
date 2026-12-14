@@ -8,12 +8,18 @@ struct Movie: Identifiable, Codable {
     var addedAt = Date()
     var isInLibrary: Bool? = nil
     var accent: Int = 0
+    var tmdbID: Int? = nil
+    var backdropURL: String? = nil
+    var posterURL: String? = nil
 }
 struct DownloadTask: Identifiable, Codable {
     let id: String
     let title: String
     let status: String
     let progress: Double
+    var phase: String? = nil
+    var progressKnown: Bool? = nil
+    var embyConfirmed: Bool? = nil
 }
 struct SearchResult: Identifiable, Codable {
     let id: String
@@ -21,6 +27,47 @@ struct SearchResult: Identifiable, Codable {
     let quality: String
     let size: String
     let provider: String
+    var panType: String? = nil
+    var resolution: [String]? = nil
+    var sourceTags: [String]? = nil
+    var subtitleLanguages: [String]? = nil
+    var unlockPoints: Double? = nil
+    var sizeGiB: Double? = nil
+}
+struct MediaInfo: Identifiable, Codable, Hashable {
+    let id: Int
+    let title: String
+    var originalTitle: String? = nil
+    var year: String? = nil
+    var overview: String? = nil
+    var backdropURL: String? = nil
+    var posterURL: String? = nil
+    var rating: Double? = nil
+    var runtime: Int? = nil
+    var genres: [String]? = nil
+}
+struct GatewayCapabilities: Codable {
+    let library: Bool
+    let search: Bool
+    let submit: Bool
+    let paidUnlock: Bool
+    let progress: String
+    var version: String? = nil
+}
+struct SaveDestination: Identifiable, Codable, Hashable {
+    let id: String
+    let label: String
+    let path: String
+    static let presets: [SaveDestination] = [
+        .init(id: "chinese-movies", label: "华语电影", path: "/离线/电影/华语电影"),
+        .init(id: "foreign-movies", label: "外语电影", path: "/离线/电影/外语电影"),
+        .init(id: "animated-movies", label: "动画电影", path: "/离线/电影/动画电影"),
+        .init(id: "chinese-tv", label: "国产剧", path: "/离线/电视剧/国产剧"),
+        .init(id: "western-tv", label: "欧美剧", path: "/离线/电视剧/欧美剧"),
+        .init(id: "asian-tv", label: "日韩剧", path: "/离线/电视剧/日韩剧"),
+        .init(id: "documentaries", label: "纪录片", path: "/离线/纪录片"),
+        .init(id: "variety", label: "综艺", path: "/离线/综艺")
+    ]
 }
 struct AppSettings: Codable {
     var embyURL = ""

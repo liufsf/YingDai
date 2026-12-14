@@ -16,7 +16,6 @@ struct RootView: View {
                 .tabItem { Label("设置", systemImage: "slider.horizontal.3") }
         }
         .tint(YDTheme.gold)
-        .preferredColorScheme(.dark)
         .toolbarBackground(YDTheme.background, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -97,7 +96,7 @@ private struct YDLibraryView: View {
 
     private var emptyLibrary: some View {
         VStack(spacing: 18) {
-            YDEmptyState(symbol: "rectangle.stack.badge.plus", title: "给喜欢的电影留个位置", message: "添加片名与来源，建立你的待收清单。\n查库与资源提交都需要你主动操作。")
+            YDEmptyState(symbol: "rectangle.stack.badge.plus", title: "给喜欢的电影留个位置", message: "添加片名与来源，建立你的待收清单。\n查库需要你主动操作；真实提交与下载始终关闭。")
             Button { showingAdd = true } label: { Label("收下第一部", systemImage: "plus") }
                 .buttonStyle(YDPrimaryButtonStyle())
             if store.isDemo {
@@ -120,12 +119,12 @@ private struct YDLibraryView: View {
                     YDMovieDetailView(movie: movie)
                 } label: {
                     VStack(alignment: .leading, spacing: 10) {
-                        YDPoster(title: movie.title, accent: movie.accent)
+                        YDPoster(title: movie.title, accent: movie.accent, posterURL: movie.posterURL)
                         Text(movie.title)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(YDTheme.text)
                             .lineLimit(2)
-                        Label(libraryText(movie.isInLibrary), systemImage: librarySymbol(movie.isInLibrary))
+                        Label(libraryText(movie.isInLibrary, precise: movie.tmdbID != nil), systemImage: librarySymbol(movie.isInLibrary))
                             .font(.caption2)
                             .foregroundStyle(movie.isInLibrary == true ? YDTheme.success : YDTheme.muted)
                     }
@@ -136,8 +135,9 @@ private struct YDLibraryView: View {
     }
 }
 
-private func libraryText(_ value: Bool?) -> String {
+private func libraryText(_ value: Bool?, precise: Bool = false) -> String {
     guard let value else { return "尚未查库" }
+    if precise { return value ? "TMDB ID 匹配已在库" : "未找到相同 TMDB ID" }
     return value ? "找到同名条目" : "未找到同名条目"
 }
 
@@ -186,7 +186,6 @@ private struct YDAddMovieView: View {
             .ydErrorAlert($error)
             .tint(YDTheme.gold)
         }
-        .preferredColorScheme(.dark)
     }
 
     private func add() {
@@ -214,9 +213,7 @@ private struct YDMovieDetailView: View {
             YDBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    YDPoster(title: currentMovie.title, accent: currentMovie.accent, large: true)
-                        .frame(maxWidth: 245)
-                        .frame(maxWidth: .infinity)
+                    artwork
                     Text(currentMovie.title)
                         .font(.title.bold())
                         .foregroundStyle(YDTheme.text)
@@ -229,7 +226,7 @@ private struct YDMovieDetailView: View {
                         Label("搜索这部电影的资源", systemImage: "magnifyingglass")
                     }
                     .buttonStyle(YDPrimaryButtonStyle())
-                    Text("进入搜索页后，点击搜索才会发起请求。收片不等于入库；提交资源前还会再次确认。")
+                    Text("进入搜索页后，点击搜索才会发起请求。收片不等于入库；真实资源提交与下载始终关闭。")
                         .font(.caption).foregroundStyle(YDTheme.muted)
                 }
                 .padding(20)
@@ -239,6 +236,34 @@ private struct YDMovieDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .ydErrorAlert($error)
         .onChange(of: store.isDemo) { _, _ in checked = nil }
+    }
+
+    @ViewBuilder private var artwork: some View {
+        if let url = YDArtworkURL.trusted(currentMovie.backdropURL) {
+            GeometryReader { proxy in
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .clipped()
+                    } else {
+                        ZStack {
+                            YDTheme.elevated
+                            Image(systemName: "film.stack")
+                                .font(.largeTitle).foregroundStyle(YDTheme.gold)
+                        }
+                    }
+                }
+            }
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 20))
+            .accessibilityLabel("\(currentMovie.title)，电影横图")
+        } else {
+            YDPoster(title: currentMovie.title, accent: currentMovie.accent,
+                     large: true, posterURL: currentMovie.posterURL)
+                .frame(maxWidth: 245)
+                .frame(maxWidth: .infinity)
+        }
     }
 
     private var metadata: some View {
@@ -266,7 +291,7 @@ private struct YDMovieDetailView: View {
                     Spacer()
                     if store.isDemo { YDBadge(text: "演示不查库") }
                 }
-                Label(libraryText(checked ?? currentMovie.isInLibrary), systemImage: librarySymbol(checked ?? currentMovie.isInLibrary))
+                Label(libraryText(checked ?? currentMovie.isInLibrary, precise: currentMovie.tmdbID != nil), systemImage: librarySymbol(checked ?? currentMovie.isInLibrary))
                     .font(.subheadline).foregroundStyle(YDTheme.muted)
                 Button {
                     Task { await checkLibrary() }
@@ -278,7 +303,9 @@ private struct YDMovieDetailView: View {
                 }
                 .buttonStyle(YDPrimaryButtonStyle())
                 .disabled(isChecking)
-                Text("结果保存为本地快照，不修改 Emby。仅按片名或原名严格匹配，不做 TMDB ID 核验；同名匹配可能漏掉译名或年份差异，未找到同名条目不代表库内不存在。演示模式不查询真实库。")
+                Text(currentMovie.tmdbID != nil
+                     ? "通过 TMDB ID 精准核验 Emby，结果仅保存为本地快照，不修改媒体库。演示模式不查询真实库。"
+                     : "此收片尚无 TMDB ID，回退按片名或原名严格匹配。同名匹配可能漏掉译名或年份差异，未找到同名条目不代表库内不存在。结果仅保存为本地快照，不修改 Emby。")
                     .font(.caption2).foregroundStyle(YDTheme.muted)
             }
         }
@@ -294,239 +321,6 @@ private struct YDMovieDetailView: View {
             guard demoAtStart == store.isDemo else { return }
             checked = result
         } catch { self.error = error.localizedDescription }
-    }
-}
-
-@MainActor
-private struct YDSearchView: View {
-    @EnvironmentObject var store: LibraryStore
-    @State private var query: String
-    @State private var results: [SearchResult] = []
-    @State private var isSearching = false
-    @State private var hasSearched = false
-    @State private var error: String?
-    @State private var selectedResult: SearchResult?
-    @State private var submittingID: String?
-    @State private var successMessage: String?
-    @State private var generation = UUID()
-    @State private var lastQuery = ""
-    @FocusState private var queryFocused: Bool
-
-    init(initialQuery: String = "") {
-        _query = State(initialValue: initialQuery)
-    }
-
-    var body: some View {
-        ZStack {
-            YDBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    intro
-                    searchBox
-                    YDModeNotice(isDemo: store.isDemo)
-                    if let successMessage {
-                        Label(successMessage, systemImage: "checkmark.circle")
-                            .font(.subheadline)
-                            .foregroundStyle(YDTheme.success)
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(YDTheme.success.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-                    }
-                    resultsSection
-                }
-                .padding(20)
-            }
-            .scrollDismissesKeyboard(.interactively)
-        }
-        .navigationTitle("搜索")
-        .navigationBarTitleDisplayMode(.large)
-        .ydErrorAlert($error)
-        .confirmationDialog(
-            store.isDemo ? "演示提交资源？" : "确认向网关提交资源？",
-            isPresented: Binding(
-                get: { selectedResult != nil },
-                set: { if !$0 { selectedResult = nil } }
-            ), titleVisibility: .visible
-        ) {
-            if let result = selectedResult {
-                Button(store.isDemo ? "演示提交（不下载）" : "确认提交") {
-                    selectedResult = nil
-                    Task { await submit(result) }
-                }
-            }
-            Button("取消", role: .cancel) { selectedResult = nil }
-        } message: {
-            Text(confirmationMessage)
-        }
-        .onChange(of: store.isDemo) { _, _ in resetResults() }
-    }
-
-    private var confirmationMessage: String {
-        let title = selectedResult?.title ?? "所选资源"
-        return store.isDemo
-            ? "\(title)\n仅演示提交流程，不会发起实际下载。"
-            : "\(title)\n提交至已配置的网关；服务可能据此创建实际下载任务。请确认有权获取此资源。"
-    }
-
-    private var intro: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("寻找下一场光影。")
-                .font(.title2.weight(.bold)).foregroundStyle(YDTheme.text)
-            Text("输入片名，搜索可用资源；每次提交都由你决定。")
-                .font(.subheadline).foregroundStyle(YDTheme.muted)
-        }
-    }
-
-    private var searchBox: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").foregroundStyle(YDTheme.gold)
-                TextField("搜索电影名称", text: $query)
-                    .font(.body)
-                    .foregroundStyle(YDTheme.text)
-                    .focused($queryFocused)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
-                    .onSubmit { launchSearch() }
-                if !query.isEmpty {
-                    Button { query = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(YDTheme.muted)
-                    }
-                    .accessibilityLabel("清空搜索词")
-                }
-            }
-            .padding(15)
-            .background(YDTheme.surface, in: RoundedRectangle(cornerRadius: 14))
-            Button { launchSearch() } label: {
-                HStack(spacing: 8) {
-                    if isSearching { ProgressView().tint(YDTheme.background) }
-                    Text(isSearching ? "正在搜索…" : "搜索资源")
-                }
-            }
-            .buttonStyle(YDPrimaryButtonStyle())
-            .disabled(isSearching || submittingID != nil || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-    }
-
-    @ViewBuilder private var resultsSection: some View {
-        if isSearching {
-            VStack(spacing: 12) {
-                ProgressView().tint(YDTheme.gold)
-                Text(store.isDemo ? "正在读取演示资源…" : "正在向服务请求资源…")
-                    .font(.caption).foregroundStyle(YDTheme.muted)
-            }
-            .frame(maxWidth: .infinity).padding(.vertical, 40)
-        } else if !results.isEmpty {
-            HStack {
-                Text("“\(lastQuery)”的资源").font(.headline)
-                Spacer()
-                Text("\(results.count) 项").font(.caption).foregroundStyle(YDTheme.muted)
-            }
-            .foregroundStyle(YDTheme.text)
-            LazyVStack(spacing: 12) {
-                ForEach(results) { result in
-                    YDSearchResultCard(result: result, isDemo: store.isDemo, isSubmitting: submittingID == result.id) {
-                        selectedResult = result
-                    }
-                    .disabled(submittingID != nil)
-                }
-            }
-        } else if hasSearched {
-            YDEmptyState(symbol: "magnifyingglass", title: "没有找到匹配资源", message: "试试更短的片名，或检查服务配置后重新搜索。")
-        } else {
-            YDEmptyState(symbol: "sparkle.magnifyingglass", title: "从一个片名开始", message: "不会自动搜索，不会后台提交。\n演示模式的搜索结果均为示例。")
-        }
-    }
-
-    private func launchSearch() {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isSearching, submittingID == nil else { return }
-        queryFocused = false
-        isSearching = true
-        hasSearched = false
-        results = []
-        successMessage = nil
-        lastQuery = text
-        let requestID = UUID()
-        generation = requestID
-        Task {
-            defer { if generation == requestID { isSearching = false } }
-            do {
-                let found = try await store.search(text)
-                guard generation == requestID else { return }
-                results = found
-                hasSearched = true
-            } catch {
-                guard generation == requestID else { return }
-                self.error = error.localizedDescription
-            }
-        }
-    }
-
-    private func submit(_ result: SearchResult) async {
-        guard submittingID == nil else { return }
-        let demoAtStart = store.isDemo
-        submittingID = result.id
-        defer { submittingID = nil }
-        do {
-            try await store.submit(result)
-            guard demoAtStart == store.isDemo else { return }
-            successMessage = demoAtStart ? "演示提交已完成，未触发实际下载。" : "资源已提交至网关，请在进度页查看服务返回的状态。"
-        } catch { self.error = error.localizedDescription }
-    }
-
-    private func resetResults() {
-        generation = UUID()
-        results = []
-        selectedResult = nil
-        successMessage = nil
-        hasSearched = false
-        isSearching = false
-    }
-}
-
-private struct YDSearchResultCard: View {
-    let result: SearchResult
-    let isDemo: Bool
-    let isSubmitting: Bool
-    let onSubmit: () -> Void
-
-    var body: some View {
-        YDCard {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "film.stack")
-                        .font(.title2).foregroundStyle(YDTheme.gold)
-                        .frame(width: 36, height: 40)
-                    Text(result.title)
-                        .font(.headline).foregroundStyle(YDTheme.text)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if isDemo { YDBadge(text: "示例") }
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { tags }
-                    VStack(alignment: .leading, spacing: 8) { tags }
-                }
-                Button(action: onSubmit) {
-                    HStack {
-                        if isSubmitting { ProgressView().tint(YDTheme.gold) }
-                        Text(isSubmitting ? "正在提交…" : (isDemo ? "演示提交" : "提交资源"))
-                        Spacer()
-                        Image(systemName: "arrow.up.right")
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.top, 4)
-                }
-                .disabled(isSubmitting)
-                .tint(YDTheme.gold)
-            }
-        }
-    }
-
-    @ViewBuilder private var tags: some View {
-        YDBadge(text: result.quality.isEmpty ? "画质未知" : result.quality)
-        YDBadge(text: result.size.isEmpty ? "大小未知" : result.size, color: YDTheme.muted)
-        YDBadge(text: result.provider.isEmpty ? "来源未知" : result.provider, symbol: "externaldrive", color: YDTheme.muted)
     }
 }
 
@@ -549,18 +343,28 @@ private struct YDProgressView: View {
                     }
                     YDModeNotice(isDemo: store.isDemo)
                     if store.tasks.isEmpty {
-                        YDEmptyState(symbol: "tray", title: "还没有任务", message: "搜索资源并确认提交后，可在这里查看进度。\n下拉刷新或点击右上角获取最新状态。")
+                        YDEmptyState(symbol: "tray", title: "还没有任务", message: "这里只读展示服务已有任务，不会创建下载。\n下拉刷新或点击右上角获取最新状态。")
                         if store.isDemo {
-                            YDTaskRow(title: "星际漫游 · 进度样式预览", status: "演示中 · 非真实下载", progress: 0.62, isDemo: true)
+                            YDTaskRow(title: "星际漫游 · 进度样式预览", status: "演示中 · 非真实下载",
+                                      progress: 0.62, isDemo: true, phase: "downloading",
+                                      progressKnown: true, embyConfirmed: false)
                             Text("此卡片仅用于预览界面，不是实际任务。")
                                 .font(.caption2).foregroundStyle(YDTheme.muted)
                         }
                     } else {
                         LazyVStack(spacing: 14) {
                             ForEach(store.tasks) { task in
-                                YDTaskRow(title: task.title, status: task.status, progress: task.progress, isDemo: store.isDemo)
+                                YDTaskRow(title: task.title, status: task.status,
+                                          progress: task.progress, isDemo: store.isDemo,
+                                          phase: task.phase, progressKnown: task.progressKnown,
+                                          embyConfirmed: task.embyConfirmed)
                             }
                         }
+                    }
+                    if let error = store.lastError {
+                        Label("最近请求失败；以下状态可能是上次保留的快照。\n\(error)", systemImage: "exclamationmark.circle")
+                            .font(.caption).foregroundStyle(YDTheme.gold)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Text("影袋不会凭空推进进度。真实模式仅展示服务提供的任务；演示模式不会实际下载。")
                         .font(.caption).foregroundStyle(YDTheme.muted)
@@ -602,35 +406,85 @@ private struct YDTaskRow: View {
     let status: String
     let progress: Double
     let isDemo: Bool
+    var phase: String? = nil
+    var progressKnown: Bool? = nil
+    var embyConfirmed: Bool? = nil
 
-    private var boundedProgress: Double {
-        progress.isFinite ? min(max(progress, 0), 1) : 0
+    // Missing metadata is unknown, never an implicit 0% or completed state.
+    private var hasProgress: Bool { progressKnown == true && progress.isFinite }
+    private var boundedProgress: Double { min(max(progress.isFinite ? progress : 0, 0), 1) }
+    private var isConfirmed: Bool { embyConfirmed == true }
+    private var stage: String {
+        let cleanPhase = phase?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let raw = (cleanPhase.isEmpty ? status : cleanPhase)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch raw.lowercased() {
+        case "queued", "pending": return "排队中"
+        case "submitted": return "已提交 · 等待服务处理"
+        case "searching": return "搜索中"
+        case "resolving": return "解析资源中"
+        case "downloading": return "下载中"
+        case "downloaded", "completed", "complete", "done": return "下载阶段已完成"
+        case "transferring": return "转存中"
+        case "organizing": return "整理中"
+        case "organized": return "整理阶段已完成"
+        case "scanning", "importing": return "媒体库扫描中"
+        case "failed", "error": return "处理失败"
+        case "paused": return "已暂停"
+        case "cancelled", "canceled": return "已取消"
+        default:
+            if raw.isEmpty { return "阶段未知" }
+            // Unverified server claims are not presented as confirmed library imports.
+            if !isConfirmed && (raw.contains("入库") || raw.lowercased().contains("emby")
+                || raw.lowercased() == "imported" || raw.lowercased() == "in_library") {
+                return "服务报告已处理 · 入库待核验"
+            }
+            return raw
+        }
     }
 
     var body: some View {
         YDCard {
             VStack(alignment: .leading, spacing: 15) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: boundedProgress >= 1 ? "checkmark.circle" : "arrow.down.circle")
-                        .font(.title2.weight(.light))
-                        .foregroundStyle(boundedProgress >= 1 ? YDTheme.success : YDTheme.gold)
-                    Text(title)
-                        .font(.headline).foregroundStyle(YDTheme.text)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if isDemo { YDBadge(text: "演示") }
-                }
-                ProgressView(value: boundedProgress, total: 1)
-                    .tint(YDTheme.gold)
-                HStack {
-                    Text(status.isEmpty ? "状态未知" : status)
-                        .font(.caption).foregroundStyle(YDTheme.muted)
-                    Spacer()
-                    Text("\(Int((boundedProgress * 100).rounded()))%")
-                        .font(.system(.caption, design: .monospaced).weight(.medium))
-                        .foregroundStyle(YDTheme.gold)
-                }
+                heading
+                YDBadge(text: stage, symbol: "circle.dotted", color: YDTheme.muted)
+                progressSection
+                confirmationSection
             }
         }
+    }
+
+    private var heading: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: isConfirmed ? "checkmark.shield" : "arrow.triangle.2.circlepath")
+                .font(.title2.weight(.light))
+                .foregroundStyle(isConfirmed ? YDTheme.success : YDTheme.gold)
+            Text(title)
+                .font(.headline).foregroundStyle(YDTheme.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if isDemo { YDBadge(text: "演示 · 非真实任务") }
+        }
+    }
+
+    @ViewBuilder private var progressSection: some View {
+        if hasProgress {
+            ProgressView(value: boundedProgress, total: 1).tint(YDTheme.gold)
+            Text("阶段进度 \(Int((boundedProgress * 100).rounded()))%")
+                .font(.system(.caption, design: .monospaced).weight(.medium))
+                .foregroundStyle(YDTheme.gold)
+        } else {
+            Label("服务未提供可量化进度", systemImage: "minus.circle")
+                .font(.caption).foregroundStyle(YDTheme.muted)
+        }
+    }
+
+    private var confirmationSection: some View {
+        Label(isConfirmed ? (isDemo ? "演示：Emby 确认入库（非真实）" : "Emby 已确认入库")
+                          : "Emby 入库未确认 · 完成或整理不等于入库",
+              systemImage: isConfirmed ? "checkmark.shield" : "questionmark.circle")
+            .font(.caption2)
+            .foregroundStyle(isConfirmed ? YDTheme.success : YDTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -643,6 +497,12 @@ private struct YDSettingsView: View {
     @State private var error: String?
     @State private var saved = false
     @State private var confirmingLiveMode = false
+    @AppStorage("appearance") private var appearance = "system"
+    @State private var isTestingConnection = false
+    @State private var connectionLines: [String] = []
+    @State private var capabilities: GatewayCapabilities?
+    @State private var capabilityError: String?
+    @State private var connectionGeneration = UUID()
 
     // Bind each field through the published value type; no detached settings copy.
     private var demoBinding: Binding<Bool> {
@@ -661,9 +521,12 @@ private struct YDSettingsView: View {
     var body: some View {
         Form {
             brandingSection
+            appearanceSection
             modeSection
             embySection
             gatewaySection
+            connectionSection
+            capabilitiesSection
             securitySection
             saveSection
             importSection
@@ -678,7 +541,7 @@ private struct YDSettingsView: View {
             Button("取消", role: .cancel) {}
             Button("切换") { store.isDemo = false }
         } message: {
-            Text("后续查库、搜索和确认提交将连接已配置的服务。切换本身不会创建下载任务；未配置的服务会返回错误。")
+            Text("后续查库、搜索和任务读取将连接已配置的服务。真实提交与下载始终关闭；未配置的服务会返回错误。")
         }
         .alert("已保存", isPresented: $saved) {
             Button("好", role: .cancel) {}
@@ -691,6 +554,11 @@ private struct YDSettingsView: View {
             gatewayToken = KeychainStore.read("gatewayToken")
             tokensLoaded = true
         }
+        .onChange(of: store.isDemo) { _, _ in resetConnectionReport() }
+        .onChange(of: store.settings.embyURL) { _, _ in resetConnectionReport() }
+        .onChange(of: store.settings.embyUserID) { _, _ in resetConnectionReport() }
+        .onChange(of: store.settings.gatewayURL) { _, _ in resetConnectionReport() }
+        .onChange(of: store.settings.allowInsecureHTTP) { _, _ in resetConnectionReport() }
     }
 
     private var brandingSection: some View {
@@ -710,6 +578,112 @@ private struct YDSettingsView: View {
             .padding(.vertical, 7)
         }
         .listRowBackground(YDTheme.surface)
+    }
+
+    private var appearanceSection: some View {
+        Section {
+            Picker("显示外观", selection: $appearance) {
+                Text("跟随系统").tag("system")
+                Text("浅色").tag("light")
+                Text("深色").tag("dark")
+            }
+        } header: { Text("外观") } footer: {
+            Text("暖白与深海蓝随你的选择切换；外观设置自动保存。")
+        }
+        .listRowBackground(YDTheme.surface)
+    }
+
+    private var connectionSection: some View {
+        Section {
+            Button { Task { await testConnection() } } label: {
+                HStack(spacing: 10) {
+                    if isTestingConnection { ProgressView().tint(YDTheme.gold) }
+                    else { Image(systemName: "network") }
+                    Text(isTestingConnection ? "正在测试只读连接…" : "测试连接")
+                }
+            }
+            .disabled(isTestingConnection)
+            connectionStatusRow("library · 媒体库", keywords: ["emby", "library", "媒体库"], capability: capabilities?.library)
+            connectionStatusRow("search · 影片搜索", keywords: ["影片搜索", "search"], capability: capabilities?.search)
+            connectionStatusRow("tasks · 任务读取", keywords: ["任务", "tasks"], capability: nil)
+            if !connectionLines.isEmpty {
+                DisclosureGroup("完整只读测试报告") {
+                    ForEach(Array(connectionLines.enumerated()), id: \.offset) { line in
+                        Text(line.element).font(.caption).foregroundStyle(YDTheme.muted)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        } header: { Text("连接诊断 · 各接口独立") } footer: {
+            Text("先保存令牌再测试。仅执行能力查询、查库、搜索与任务读取，不会提交、解锁或下载。某一接口成功不代表其他接口可用。")
+        }
+        .listRowBackground(YDTheme.surface)
+    }
+
+    private func connectionStatusRow(_ title: String, keywords: [String], capability: Bool?) -> some View {
+        let matched = connectionLines.filter { line in
+            keywords.contains { line.lowercased().contains($0.lowercased()) }
+        }
+        let fallback = capability.map { $0 ? "网关声明可读 · 尚未独立验证" : "网关未声明支持" } ?? "尚未测试"
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(YDTheme.text)
+            Text(isTestingConnection ? "检测中…" : (matched.isEmpty ? fallback : matched.joined(separator: "\n")))
+                .font(.caption).foregroundStyle(YDTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private var capabilitiesSection: some View {
+        Section {
+            if let capabilities {
+                LabeledContent("查库读取", value: capabilities.library ? "网关声明支持" : "未声明支持")
+                LabeledContent("资源搜索", value: capabilities.search ? "网关声明支持" : "未声明支持")
+                LabeledContent("任务进度能力", value: capabilities.progress)
+                if let version = capabilities.version { LabeledContent("网关版本", value: version) }
+                LabeledContent("网关提交声明", value: capabilities.submit ? "服务支持 · 本应用禁用" : "不支持")
+                LabeledContent("付费解锁声明", value: capabilities.paidUnlock ? "服务支持 · 本应用禁用" : "不支持")
+            } else {
+                Text(capabilityError ?? "点击测试连接后，读取网关 capabilities。")
+                    .font(.caption).foregroundStyle(YDTheme.muted)
+            }
+            Label("真实下载始终关闭", systemImage: "lock.shield")
+                .font(.subheadline.weight(.semibold)).foregroundStyle(YDTheme.gold)
+        } header: { Text("服务能力 · 只读展示") } footer: {
+            Text("可读不等于可提交。即使服务声明 submit 或 paidUnlock 可用，本版本也不执行生产提交、付费解锁、下载或媒体库写入。")
+        }
+        .listRowBackground(YDTheme.surface)
+    }
+
+    private func testConnection() async {
+        guard !isTestingConnection else { return }
+        let generation = UUID()
+        connectionGeneration = generation
+        let demoAtStart = store.isDemo
+        isTestingConnection = true
+        connectionLines = []
+        capabilities = nil
+        capabilityError = nil
+        defer { if connectionGeneration == generation { isTestingConnection = false } }
+        let report = await store.connectionReport()
+        guard generation == connectionGeneration, demoAtStart == store.isDemo else { return }
+        connectionLines = report
+        do {
+            let result = try await store.capabilities()
+            guard generation == connectionGeneration, demoAtStart == store.isDemo else { return }
+            capabilities = result
+        } catch {
+            guard generation == connectionGeneration, demoAtStart == store.isDemo else { return }
+            capabilityError = "能力读取失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func resetConnectionReport() {
+        connectionGeneration = UUID()
+        isTestingConnection = false
+        connectionLines = []
+        capabilities = nil
+        capabilityError = nil
     }
 
     private var modeSection: some View {
@@ -738,7 +712,7 @@ private struct YDSettingsView: View {
         } header: {
             Label("Emby 媒体库", systemImage: "externaldrive")
         } footer: {
-            Text("用于按片名或原名严格匹配同名条目，不做 TMDB ID 核验。服务地址可保留 /emby 等子路径；令牌只保存到系统 Keychain。")
+            Text("有 TMDB ID 的影片使用精准核验；旧片单无 ID 时回退片名匹配。服务地址可保留 /emby 等子路径；令牌只保存到系统 Keychain。")
         }
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
@@ -756,7 +730,7 @@ private struct YDSettingsView: View {
         } header: {
             Label("资源与任务网关", systemImage: "network")
         } footer: {
-            Text("搜索、提交和任务状态使用此连接。真实提交前会再次确认，不会因保存设置而下载。")
+            Text("搜索、能力查询和任务读取使用此连接。真实提交、付费解锁与下载始终关闭。")
         }
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
@@ -804,7 +778,7 @@ private struct YDSettingsView: View {
     private var aboutSection: some View {
         Section {
             Label("原生 SwiftUI · iOS 17+", systemImage: "iphone")
-            Label("本地渐变封面 · 无网络图片", systemImage: "paintpalette")
+            Label("TMDB 安全图片 · 失败回退本地封面", systemImage: "paintpalette")
             Label("仅获取你拥有合法权利的内容", systemImage: "checkmark.shield")
         } header: { Text("关于影袋") }
             .font(.caption)

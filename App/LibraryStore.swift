@@ -70,11 +70,12 @@ import Combine
     }
     func refresh() async {
         if isDemo { tasks = Self.demoTasks; return }
+        let currentSettings = settings
         do {
-            let fetched: [DownloadTask] = try await APIClient(settings: settings).gateway(path: ["v1", "tasks"])
+            let fetched: [DownloadTask] = try await APIClient(settings: currentSettings).gateway(path: ["v1", "tasks"])
             guard !isDemo else { return }
             tasks = fetched
-        } catch { tasks = []; lastError = error.localizedDescription }
+        } catch { lastError = "刷新失败，已保留上次任务快照：\(error.localizedDescription)" }
     }
     func search(_ query: String) async throws -> [SearchResult] {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,8 +87,12 @@ import Combine
         return try await APIClient(settings: settings).gateway(path: ["v1", "search"], query: [.init(name: "q", value: clean)])
     }
     func checkLibrary(_ movie: Movie) async throws -> Bool {
+        guard storageReadable else { throw AppError.message("片单读取异常，已禁止覆盖原文件") }
         guard !isDemo else { throw AppError.message("演示模式不查询真实媒体库；请到设置关闭演示并配置 Emby") }
-        let found = try await APIClient(settings: settings).checkLibrary(title: movie.title)
+        let api = APIClient(settings: settings)
+        let found: Bool
+        if let tmdbID = movie.tmdbID { found = try await api.checkMedia(id: tmdbID) }
+        else { found = try await api.checkLibrary(title: movie.title) }
         guard !isDemo else { throw AppError.message("模式已切换，请重新查询") }
         if let index = movies.firstIndex(where: { $0.id == movie.id }) {
             var next = movies
@@ -102,6 +107,53 @@ import Combine
         let task = try await APIClient(settings: settings).submit(resourceID: result.id)
         if !isDemo, !tasks.contains(where: { $0.id == task.id }) { tasks.insert(task, at: 0) }
     }
+    func movieCandidates(_ query: String) async throws -> [MediaInfo] {
+        if isDemo { return [Self.demoMedia] }
+        return try await APIClient(settings: settings).gateway(path: ["v1", "movies", "search"], query: [.init(name: "q", value: query)])
+    }
+    func movieDetails(_ id: Int) async throws -> MediaInfo {
+        if isDemo { return Self.demoMedia }
+        return try await APIClient(settings: settings).gateway(path: ["v1", "movies", String(id)])
+    }
+    func movieResources(_ id: Int) async throws -> [SearchResult] {
+        if isDemo {
+            return [SearchResult(id: "demo-upgrade-1", title: "演示资源 · 非真实下载", quality: "2160p", size: "18.6 GB", provider: "演示 · 不可提交", panType: "115", resolution: ["2160p"], sourceTags: ["演示"], unlockPoints: 0, sizeGiB: 18.6),
+                    SearchResult(id: "demo-upgrade-2", title: "演示资源 · 非真实下载", quality: "1080p", size: "5.2 GB", provider: "演示 · 不可提交", panType: "magnet", resolution: ["1080p"], unlockPoints: nil, sizeGiB: 5.2)]
+        }
+        return try await APIClient(settings: settings).gateway(path: ["v1", "movies", String(id), "resources"])
+    }
+    func checkMedia(_ media: MediaInfo) async throws -> Bool {
+        guard !isDemo else { throw AppError.message("演示模式不访问真实媒体库") }
+        return try await APIClient(settings: settings).checkMedia(id: media.id)
+    }
+    func saveMedia(_ media: MediaInfo) throws {
+        guard !isDemo else { throw AppError.message("演示资料不会写入真实收藏片单") }
+        guard storageReadable else { throw AppError.message("原始数据读取异常，禁止覆盖片单") }
+        guard !movies.contains(where: { $0.tmdbID == media.id }) else { throw AppError.message("这部影片已在影袋中") }
+        var next = movies
+        next.insert(Movie(title: media.title, source: "https://www.themoviedb.org/movie/\(media.id)", accent: movies.count % 4, tmdbID: media.id, backdropURL: media.backdropURL, posterURL: media.posterURL), at: 0)
+        try JSONEncoder().encode(next).write(to: movieFile, options: [.atomic, .completeFileProtection])
+        movies = next
+    }
+    func capabilities() async throws -> GatewayCapabilities {
+        if isDemo { return GatewayCapabilities(library: false, search: true, submit: false, paidUnlock: false, progress: "demo", version: "演示") }
+        return try await APIClient(settings: settings).gateway(path: ["v1", "capabilities"])
+    }
+    func connectionReport() async -> [String] {
+        guard !isDemo else { return ["演示模式：未连接真实服务"] }
+        let api = APIClient(settings: settings)
+        var report: [String] = []
+        do { let c = try await capabilities(); report.append("网关：\(c.version ?? "旧版") · 查库\(c.library ? "可用" : "不可用") · 搜索\(c.search ? "可用" : "不可用") · 提交关闭") }
+        catch { report.append("网关连接失败：\(error.localizedDescription)") }
+        do { let _: [DownloadTask] = try await api.gateway(path: ["v1", "tasks"]); report.append("任务：读取成功") }
+        catch { report.append("任务读取失败：\(error.localizedDescription)") }
+        do { let _: Bool = try await api.checkLibrary(title: "星际穿越"); report.append("Emby：授权查询成功（不代表该影片存在）") }
+        catch { report.append("Emby查询失败：\(error.localizedDescription)") }
+        do { let _: [MediaInfo] = try await api.gateway(path: ["v1", "movies", "search"], query: [.init(name: "q", value: "星际穿越")]); report.append("影片搜索：读取成功") }
+        catch { report.append("影片搜索失败：\(error.localizedDescription)") }
+        return report
+    }
+    private static let demoMedia = MediaInfo(id: 157336, title: "星际穿越（演示）", originalTitle: "Interstellar", year: "2014", overview: "这是一份界面演示资料，用于预览横向封面、影片简介和资源筛选，不会请求网络或提交下载。真实电影资料将在关闭演示并连接网关后获取。", rating: nil, runtime: nil, genres: ["演示"])
     private struct SharedDraft: Codable { let title: String; let source: String }
     private static let demoTasks = [
         DownloadTask(id: "demo-task-1", title: "星际穿越（示例）", status: "演示 · 下载中", progress: 0.68),
