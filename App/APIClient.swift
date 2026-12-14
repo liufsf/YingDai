@@ -67,8 +67,11 @@ struct APIClient {
         return try await send(endpoint(settings.gatewayURL, path: ["v1", "submission-quotes"]), token: KeychainStore.read("gatewayToken"), header: "Authorization", method: "POST", body: data)
     }
     func confirmSubmission(quote: SubmissionQuote, requestID: String) async throws -> SubmissionReceipt {
+        try await confirmSubmission(quoteID: quote.quoteId, points: quote.points, requestID: requestID)
+    }
+    func confirmSubmission(quoteID: String, points: Double, requestID: String) async throws -> SubmissionReceipt {
         struct Body: Encodable { let quoteId: String; let requestId: String; let confirmedPoints: Double }
-        let data = try JSONEncoder().encode(Body(quoteId: quote.quoteId, requestId: requestID, confirmedPoints: quote.points))
+        let data = try JSONEncoder().encode(Body(quoteId: quoteID, requestId: requestID, confirmedPoints: points))
         // The server may spend time unlocking and submitting; do not cut it off early.
         return try await send(endpoint(settings.gatewayURL, path: ["v1", "submissions"]), token: KeychainStore.read("gatewayToken"), header: "Authorization", method: "POST", body: data, timeout: 90)
     }

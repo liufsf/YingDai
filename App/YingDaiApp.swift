@@ -1,7 +1,7 @@
 import SwiftUI
 
-@main struct YingDaiApp: App {
-    @StateObject private var store = LibraryStore()
+@main @MainActor struct YingDaiApp: App {
+    @StateObject private var store = LibraryStore.shared
     @AppStorage("appearance") private var appearance = "system"
     @Environment(\.scenePhase) private var scenePhase
 

@@ -2,6 +2,8 @@ import Foundation
 import Combine
 
 @MainActor final class LibraryStore: ObservableObject {
+    /// Single instance shared by the app and Shortcuts actions so both see one state.
+    static let shared = LibraryStore()
     @Published private(set) var movies: [Movie] = []
     @Published var settings = AppSettings()
     @Published private(set) var tasks: [DownloadTask] = []
@@ -169,6 +171,33 @@ import Combine
         if isDemo { return try await movieResources(id) }
         return try await APIClient(settings: settings).tvResources(id, season: season)
     }
+    // MARK: - Shortcuts helpers
+
+    func libraryContainsForIntent(title: String) async throws -> Bool {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw AppError.message("片名不能为空") }
+        guard !isDemo else { throw AppError.message("演示模式不查询真实媒体库") }
+        return try await APIClient(settings: settings).checkLibrary(title: clean)
+    }
+
+    /// Resolve one title to its best match plus the current resource list (read-only).
+    func resolveForIntent(query: String, kind: MediaKind, season: Int?) async throws -> (media: MediaInfo, items: [SearchResult]) {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw AppError.message("片名不能为空") }
+        guard !isDemo else { throw AppError.message("演示模式不能用于快捷指令的搜索与提交") }
+        let candidates = kind == .tv ? try await tvCandidates(clean) : try await movieCandidates(clean)
+        guard let best = candidates.first else { throw AppError.message("没有找到匹配的\(kind.label)：\(clean)") }
+        let items = kind == .tv ? try await tvResources(best.id, season: season) : try await movieResources(best.id)
+        guard !items.isEmpty else { throw AppError.message("\(best.title) 暂无可用资源") }
+        return (best, items)
+    }
+
+    func confirmSubmission(quoteID: String, points: Double, requestID: String) async throws -> SubmissionReceipt {
+        guard !isDemo else { throw AppError.message("演示模式禁止真实提交") }
+        guard points.isFinite, points >= 0 else { throw AppError.message("费用无效，已拒绝提交") }
+        return try await APIClient(settings: settings).confirmSubmission(quoteID: quoteID, points: points, requestID: requestID)
+    }
+
     func connectionReport() async -> [String] {
         guard !isDemo else { return ["演示模式：未连接真实服务"] }
         let api = APIClient(settings: settings)
