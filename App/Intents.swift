@@ -74,7 +74,8 @@ struct CheckLibraryIntent: AppIntent {
             return .result(dialog: "当前是演示模式，快捷指令不会查库。请先在影袋设置里关闭演示模式。")
         }
         let found = try await store.libraryContainsForIntent(title: title)
-        return .result(dialog: found ? "已在 Emby 库中：\(title)" : "库里还没有：\(title)")
+        let verdict = found ? "已在 Emby 库中：\(title)" : "库里还没有：\(title)"
+        return .result(dialog: "\(verdict)")
     }
 }
 
@@ -95,12 +96,13 @@ struct SearchResourcesIntent: AppIntent {
         let resolved = try await store.resolveForIntent(query: query, kind: chosen.mediaKind, season: chosen == .tv ? season : nil)
         let lines = resolved.items.prefix(8).enumerated().map { index, item -> String in
             var parts = ["\(index + 1).", item.quality.isEmpty ? "未知画质" : item.quality]
-            if !item.size.isEmpty { parts.append(item.size) }
+            if let size = item.size, !size.isEmpty { parts.append(size) }
             if let points = item.unlockPoints { parts.append("需 \(ydPointsText(points)) 积分") }
             parts.append(item.panType.isEmpty ? "未知网盘" : item.panType)
             return parts.joined(separator: " · ")
         }
-        return .result(dialog: "\(resolved.media.title) 共 \(resolved.items.count) 个资源：\n" + lines.joined(separator: "\n"))
+        let summary = "\(resolved.media.title) 共 \(resolved.items.count) 个资源：\n" + lines.joined(separator: "\n")
+        return .result(dialog: "\(summary)")
     }
 }
 
@@ -173,7 +175,7 @@ struct SubmitQuoteIntent: AppIntent {
         }
         let receipt = try await store.confirmSubmission(quoteID: parsed.quoteId, points: parsed.points,
                                                         requestID: UUID().uuidString)
-        return .result(dialog: "\(receipt.title) 已提交到 \(receipt.destination.label)。任务号 \(receipt.taskId.prefix(8))，可在影袋进度页自动跟踪。")
+        return .result(dialog: "\(receipt.title) 已提交到 \(receipt.destination.label)。任务号 \(String(receipt.taskId.prefix(8)))，可在影袋进度页自动跟踪。")
     }
 }
 
