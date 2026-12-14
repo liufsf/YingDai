@@ -28,6 +28,7 @@ targets:
         com.apple.security.application-groups: [group.best.liu.yingdai]
     settings:
       base:
+        TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_BUNDLE_IDENTIFIER: best.liu.yingdai
         INFOPLIST_FILE: App/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -46,6 +47,7 @@ targets:
         com.apple.security.application-groups: [group.best.liu.yingdai]
     settings:
       base:
+        TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_BUNDLE_IDENTIFIER: best.liu.yingdai.share
         INFOPLIST_FILE: ShareExtension/Info.plist
         APPLICATION_EXTENSION_API_ONLY: YES
