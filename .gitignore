@@ -1,0 +1,13 @@
+.DS_Store
+build/
+build-simulator/
+dist/
+*.xcodeproj/
+*.xcworkspace/
+*-build.log
+.env
+*.p12
+*.mobileprovision
+*.key
+Docs/*-private.md
+__pycache__/

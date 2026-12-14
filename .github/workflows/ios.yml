@@ -1,0 +1,55 @@
+name: Build YingDai IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'App/**'
+      - 'ShareExtension/**'
+      - 'project.yml'
+      - 'tools/**'
+      - '.github/workflows/ios.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Compile simulator target
+        run: |
+          set -o pipefail
+          xcodebuild -project YingDai.xcodeproj -scheme YingDai -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build-simulator CODE_SIGNING_ALLOWED=NO build | tee simulator-build.log
+      - name: Build unsigned device archive
+        run: |
+          set -o pipefail
+          xcodebuild -project YingDai.xcodeproj -scheme YingDai -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath build/YingDai.xcarchive CODE_SIGNING_ALLOWED=NO archive | tee device-build.log
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/YingDai.xcarchive/Products/Applications/YingDai.app dist/Payload/
+          cd dist
+          ditto -c -k --keepParent Payload YingDai-0.1.0-unsigned.ipa
+          shasum -a 256 YingDai-0.1.0-unsigned.ipa > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YingDai-0.1.0-unsigned
+          path: |
+            dist/YingDai-0.1.0-unsigned.ipa
+            dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: '*-build.log'
