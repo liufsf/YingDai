@@ -337,6 +337,13 @@ private struct YDProgressView: View {
     @State private var submissionCardErrors: [String: String] = [:]
     // Token 化，避免旧请求覆盖新数据。
     @State private var generation = UUID()
+    // 自动轮询：只刷新“状态”，不造百分比；页面可见且有需要跟踪的条目时才跑。
+    @State private var isPageVisible = false
+    @State private var pollTask: Task<Void, Never>?
+    @State private var pollGeneration = UUID()
+    @State private var lastSyncAt: Date?
+    @State private var pollFailureCount = 0
+    @State private var isPollingPaused = false
 
     var body: some View {
         ZStack {
@@ -371,19 +378,39 @@ private struct YDProgressView: View {
                 .accessibilityLabel("刷新影袋提交与订阅任务")
             }
         }
+        .onAppear {
+            // 页面可见：允许自动轮询（真正启动还要等有需要跟踪的条目）。
+            isPageVisible = true
+            startPolling()
+        }
         .onChange(of: store.isDemo) { _, _ in
             // 模式切换：丢弃旧来源的数据，避免把真实记录当演示、或反之。
+            stopPolling()
             generation = UUID()
             submissionItems = []
             submissionsLoaded = false
             submissionsError = nil
             submissionCardErrors = [:]
             refreshingSubmissionIDs = []
+            pollFailureCount = 0
+            isPollingPaused = false
+            lastSyncAt = nil
             isRefreshing = false
             Task { await refreshAll() }
         }
+        // 需要跟踪的条目出现/消失时启停轮询；全部进入终态后不再发请求。
+        .onChange(of: hasTrackableSubmissions) { _, needsTracking in
+            if needsTracking { startPolling() } else { stopPolling() }
+        }
+        // generation 变化（手动刷新 / 切模式 / 页面消失）时作废旧轮询循环。
+        .onChange(of: generation) { _, _ in restartPolling() }
+        .onChange(of: isPollingPaused) { _, paused in
+            if paused { stopPolling() }
+        }
         .onDisappear {
-            // 页面消失后不保留加载态，也不接受旧请求回写。
+            // 页面消失（切 tab、返回上级）后不保留加载态，也不接受旧请求回写，并停止轮询。
+            isPageVisible = false
+            stopPolling()
             generation = UUID()
             isRefreshing = false
             refreshingSubmissionIDs = []
@@ -396,11 +423,28 @@ private struct YDProgressView: View {
         VStack(alignment: .leading, spacing: 9) {
             Text("每一份期待，都有回响。")
                 .font(.title2.weight(.bold)).foregroundStyle(YDTheme.text)
-            Text(countSummary)
-                .font(.subheadline).foregroundStyle(YDTheme.muted)
+            HStack(alignment: .center, spacing: 8) {
+                Text(countSummary)
+                    .font(.subheadline).foregroundStyle(YDTheme.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if isPolling { liveIndicator }
+            }
             Text("状态以服务返回为准；进度只读，影袋不会凭空推进。")
                 .font(.caption).foregroundStyle(YDTheme.muted)
+            Text("每 4 秒自动更新 · 仅状态，无百分比")
+                .font(.caption2).foregroundStyle(YDTheme.muted)
         }
+    }
+
+    // 轮询进行中的低干扰指示：只占计数行右侧，不做全屏遮罩。
+    private var liveIndicator: some View {
+        HStack(spacing: 5) {
+            ProgressView().controlSize(.mini).tint(YDTheme.gold)
+            Text("自动更新中").font(.caption2).foregroundStyle(YDTheme.muted)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("正在自动更新状态")
     }
 
     private var countSummary: String {
@@ -417,6 +461,18 @@ private struct YDProgressView: View {
                 YDEmptyState(symbol: "sparkles", title: "演示模式不查询真实提交",
                              message: "关闭演示模式并配置网关后，这里会显示你提交过的任务。")
             } else {
+                YDSubmissionTrackingBar(lastUpdated: lastSyncAt,
+                                        failureCount: pollFailureCount,
+                                        isPaused: isPollingPaused,
+                                        isFinished: trackingFinished,
+                                        isTracking: isPolling)
+                if isPollingPaused {
+                    Button("恢复自动刷新") { resumePolling() }
+                        .font(.caption.weight(.semibold))
+                        .tint(YDTheme.gold)
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("手动刷新并恢复自动更新")
+                }
                 if let submissionsError {
                     errorLine(submissionsError)
                 }
@@ -497,6 +553,91 @@ private struct YDProgressView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    // MARK: - 自动轮询（只刷新状态，不含百分比）
+
+    private var isPolling: Bool { pollTask != nil }
+
+    /// “需要跟踪”：115 侧还在排队/处理，或提交链路尚未进入终态。
+    private func submissionNeedsTracking(_ item: SubmissionSummary) -> Bool {
+        let live = (item.liveStatus ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let status = item.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // 终态：115 已给出明确结局，或结果未知（需人工核查，轮询问不出更多）。
+        if live == "success" || live == "failed" { return false }
+        if status.hasSuffix("_unknown") { return false }
+        if live == "pending" || live == "running" { return true }
+        // liveStatus 为 nil / unknown（含没有 115 任务号）时，按提交链路状态判断。
+        return status == "unlocking" || status == "submitting" || status == "accepted"
+    }
+
+    private var hasTrackableSubmissions: Bool {
+        !store.isDemo && submissionItems.contains { submissionNeedsTracking($0) }
+    }
+
+    /// 全部进入终态：显示一行静态提示，不再发请求。
+    private var trackingFinished: Bool {
+        !store.isDemo && !submissionItems.isEmpty && !hasTrackableSubmissions
+    }
+
+    /// 启动 4 秒循环（不重复启动）。取消点：onDisappear / onAppear 前切 tab、isDemo、generation 变化。
+    private func startPolling() {
+        guard isPageVisible, !store.isDemo, !isPollingPaused, hasTrackableSubmissions else { return }
+        guard pollTask == nil else { return }
+        let token = UUID()
+        pollGeneration = token
+        pollTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled, token == pollGeneration else { return }
+                guard isPageVisible, !store.isDemo, !isPollingPaused, hasTrackableSubmissions else {
+                    stopPolling()
+                    return
+                }
+                // 手动刷新正在跑时让位，避免同一秒发两次相同请求。
+                if isRefreshing { continue }
+                let result = await loadSubmissions(token: generation, origin: .automatic)
+                guard !Task.isCancelled, token == pollGeneration else { return }
+                switch result {
+                case .refreshed:
+                    pollFailureCount = 0
+                case .skipped:
+                    stopPolling()
+                    return
+                case .failed:
+                    // 静默失败：保留上次数据，只累计次数；连续 3 次暂停轮询。
+                    pollFailureCount += 1
+                    if pollFailureCount >= 3 {
+                        isPollingPaused = true
+                        stopPolling()
+                        return
+                    }
+                }
+                if !hasTrackableSubmissions {
+                    stopPolling()
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopPolling() {
+        pollGeneration = UUID()
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private func restartPolling() {
+        stopPolling()
+        startPolling()
+    }
+
+    /// 暂停后的手动恢复：清计数、立即重启循环并手动刷新一次。
+    private func resumePolling() {
+        isPollingPaused = false
+        pollFailureCount = 0
+        restartPolling()
+        Task { await refreshAll() }
+    }
+
     // MARK: - 加载
 
     private func refreshAll() async {
@@ -508,32 +649,45 @@ private struct YDProgressView: View {
         // 两组相互独立：订阅失败只写 store.lastError，不会清空影袋提交。
         await store.refresh()
         guard token == generation else { return }
-        await loadSubmissions(token: token)
+        let result = await loadSubmissions(token: token, origin: .manual)
+        guard token == generation else { return }
+        if result == .refreshed {
+            // 手动刷新成功：清掉连续失败计数并解除暂停。
+            pollFailureCount = 0
+            isPollingPaused = false
+        }
+        startPolling()
     }
 
-    private func loadSubmissions(token: UUID) async {
+    @discardableResult
+    private func loadSubmissions(token: UUID, origin: YDSubmissionLoadOrigin = .manual) async -> YDSubmissionLoadResult {
         guard !store.isDemo else {
             submissionItems = []
             submissionsLoaded = false
             submissionsError = nil
             submissionCardErrors = [:]
-            return
+            return .skipped
         }
         let demoAtStart = store.isDemo
         do {
             let items = try await store.submissions()
-            guard token == generation, !store.isDemo, demoAtStart == store.isDemo else { return }
+            guard token == generation, !store.isDemo, demoAtStart == store.isDemo else { return .skipped }
             submissionItems = items
             submissionsLoaded = true
             submissionsError = nil
+            lastSyncAt = Date()
             // 已消失的卡片错误不再保留。
             submissionCardErrors = submissionCardErrors.filter { entry in
                 items.contains { $0.taskId == entry.key }
             }
+            return .refreshed
         } catch {
-            guard token == generation, !store.isDemo, demoAtStart == store.isDemo else { return }
-            // 失败只提示，不清空列表。
-            submissionsError = "影袋提交读取失败：\(error.localizedDescription)"
+            guard token == generation, !store.isDemo, demoAtStart == store.isDemo else { return .skipped }
+            // 失败只提示，不清空列表、不弹窗。
+            if origin == .manual {
+                submissionsError = "影袋提交读取失败：\(error.localizedDescription)"
+            }
+            return .failed
         }
     }
 
@@ -567,7 +721,12 @@ private struct YDProgressView: View {
             destination: receipt.destination.path.isEmpty ? old.destination : receipt.destination,
             chargedPoints: receipt.chargedPoints ?? old.chargedPoints,
             remoteTaskId: receipt.remoteTaskId ?? old.remoteTaskId,
-            message: receipt.message ?? old.message)
+            message: receipt.message ?? old.message,
+            // 单卡手动刷新同样要保留 115 实时状态，否则会把已显示的实时行抹掉。
+            liveStatus: receipt.liveStatus ?? old.liveStatus,
+            livePath: receipt.livePath ?? old.livePath,
+            liveMessage: receipt.liveMessage ?? old.liveMessage,
+            liveCheckedAt: receipt.liveCheckedAt ?? old.liveCheckedAt)
         submissionItems = next
     }
 }
@@ -582,6 +741,8 @@ private struct YDSubmissionCard: View {
         YDCard {
             VStack(alignment: .leading, spacing: 10) {
                 heading
+                // 115 实时状态：最高优先级，排在目录/阶段之前。
+                YDSubmissionLiveRow(item: item)
                 destinationLine
                 YDBadge(text: ydSubmissionStage(item.status), symbol: "circle.dotted",
                         color: ydSubmissionNeedsAttention(item.status) ? YDTheme.gold : YDTheme.muted)
@@ -677,6 +838,130 @@ private func ydPointsText(_ value: Double) -> String {
     guard rounded < 1_000_000, rounded == rounded.rounded() else { return String(rounded) }
     return String(Int(rounded))
 }
+
+// 115 实时状态行：只陈述服务返回的状态，不显示百分比、速度或剩余时间。
+private struct YDSubmissionLiveRow: View {
+    let item: SubmissionSummary
+
+    private var live: String {
+        (item.liveStatus ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var shortRemoteID: String? {
+        let raw = (item.remoteTaskId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : String(raw.prefix(8))
+    }
+
+    private var headline: String? {
+        switch live {
+        case "success": return "115 已转存成功"
+        case "failed": return "115 转存失败"
+        case "running": return shortRemoteID.map { "115 正在处理 (#\($0))" } ?? "115 正在处理"
+        case "pending": return "115 排队中"
+        // unknown / 空 / 其他：不显示这一行。
+        default: return nil
+        }
+    }
+
+    private var detail: String? {
+        switch live {
+        case "success":
+            let path = (item.livePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return path.isEmpty ? nil : "保存到 \(path)"
+        case "failed":
+            let message = (item.liveMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return message.isEmpty ? "请到 OneStrm 查看详情" : message
+        default:
+            return nil
+        }
+    }
+
+    private var symbol: String {
+        switch live {
+        case "success": return "checkmark.circle"
+        case "failed": return "exclamationmark.octagon"
+        default: return "arrow.triangle.2.circlepath"
+        }
+    }
+
+    private var tint: Color {
+        switch live {
+        case "success": return YDTheme.success
+        case "failed": return YDTheme.gold
+        default: return YDTheme.muted
+        }
+    }
+
+    var body: some View {
+        if let headline = headline {
+            VStack(alignment: .leading, spacing: 3) {
+                Label(headline, systemImage: symbol)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = detail {
+                    Text(detail)
+                        .font(.caption2).foregroundStyle(YDTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+// 自动刷新状态的一行说明：进行中 / 失败重试 / 已暂停 / 已结束跟踪。
+private struct YDSubmissionTrackingBar: View {
+    let lastUpdated: Date?
+    let failureCount: Int
+    let isPaused: Bool
+    let isFinished: Bool
+    let isTracking: Bool
+
+    private var clock: String? {
+        guard let updated = lastUpdated else { return nil }
+        return "上次更新 \(updated.formatted(date: .omitted, time: .standard))"
+    }
+
+    private var symbol: String {
+        if isPaused { return "pause.circle" }
+        if isFinished { return "checkmark.circle" }
+        return isTracking ? "arrow.triangle.2.circlepath" : "clock"
+    }
+
+    private var tint: Color {
+        (isPaused || failureCount > 0) ? YDTheme.gold : YDTheme.muted
+    }
+
+    private var title: String {
+        if isPaused { return "自动刷新已暂停，可手动刷新（连续失败 \(failureCount) 次）" }
+        if isFinished { return "已结束跟踪 · 任务均已进入终态，不再自动请求" }
+        if failureCount > 0 { return "自动更新失败 \(failureCount) 次 · 已保留上次数据，仍在重试" }
+        return isTracking ? "自动刷新已开启（每 4 秒）· 仅状态" : "等待可跟踪的任务"
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: symbol)
+                .font(.caption2).foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption2).foregroundStyle(tint)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let clock = clock {
+                    Text(clock).font(.caption2).foregroundStyle(YDTheme.muted)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// 提交列表读取来源：自动轮询失败必须静默（不弹窗、不清空），只由调用方计数。
+private enum YDSubmissionLoadOrigin: Equatable { case manual, automatic }
+private enum YDSubmissionLoadResult: Equatable { case refreshed, failed, skipped }
 
 private struct YDTaskRow: View {
     let title: String

@@ -69,6 +69,10 @@ struct SubmissionSummary: Identifiable, Codable {
     var chargedPoints: Double? = nil
     var remoteTaskId: String? = nil
     var message: String? = nil
+    var liveStatus: String? = nil
+    var livePath: String? = nil
+    var liveMessage: String? = nil
+    var liveCheckedAt: Double? = nil
     var id: String { taskId }
 }
 struct GatewayCapabilities: Codable {
@@ -113,6 +117,10 @@ struct SubmissionReceipt: Codable, Identifiable {
     var chargedPoints: Double? = nil
     var remoteTaskId: String? = nil
     var message: String? = nil
+    var liveStatus: String? = nil
+    var livePath: String? = nil
+    var liveMessage: String? = nil
+    var liveCheckedAt: Double? = nil
     var id: String { taskId }
 }
 struct AppSettings: Codable {
