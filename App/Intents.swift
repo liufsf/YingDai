@@ -96,9 +96,10 @@ struct SearchResourcesIntent: AppIntent {
         let resolved = try await store.resolveForIntent(query: query, kind: chosen.mediaKind, season: chosen == .tv ? season : nil)
         let lines = resolved.items.prefix(8).enumerated().map { index, item -> String in
             var parts = ["\(index + 1).", item.quality.isEmpty ? "未知画质" : item.quality]
-            if let size = item.size, !size.isEmpty { parts.append(size) }
+            if !item.size.isEmpty { parts.append(item.size) }
             if let points = item.unlockPoints { parts.append("需 \(ydPointsText(points)) 积分") }
-            parts.append(item.panType.isEmpty ? "未知网盘" : item.panType)
+            let pan = item.panType ?? ""
+            parts.append(pan.isEmpty ? "未知网盘" : pan)
             return parts.joined(separator: " · ")
         }
         let summary = "\(resolved.media.title) 共 \(resolved.items.count) 个资源：\n" + lines.joined(separator: "\n")
