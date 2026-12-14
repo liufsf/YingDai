@@ -8,6 +8,7 @@ final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sen
                     completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 struct APIClient {
+    private struct ServerFailure: Decodable { let error: String? }
     let settings: AppSettings
     private func endpoint(_ base: String, path: [String], query: [URLQueryItem] = []) throws -> URL {
         guard var url = URL(string: base.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -26,12 +27,12 @@ struct APIClient {
         guard let final = components.url else { throw AppError.message("无法生成请求地址") }
         return final
     }
-    private func send<T: Decodable>(_ url: URL, token: String, header: String, method: String = "GET", body: Data? = nil) async throws -> T {
+    private func send<T: Decodable>(_ url: URL, token: String, header: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 25) async throws -> T {
         guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppError.message("请先在设置中填写服务凭据") }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.httpBody = body
-        request.timeoutInterval = 25
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(header == "Authorization" ? "Bearer \(token)" : token, forHTTPHeaderField: header)
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
@@ -44,6 +45,11 @@ struct APIClient {
         guard let response = response as? HTTPURLResponse else { throw AppError.message("服务没有返回 HTTP 响应") }
         guard (200..<300).contains(response.statusCode) else {
             let code = response.statusCode
+            // Surface the gateway's own reason (no secrets) before generic text.
+            if let failure = try? JSONDecoder().decode(ServerFailure.self, from: data),
+               let text = failure.error, !text.isEmpty, text.count <= 200 {
+                throw AppError.message(text)
+            }
             let message = [401: "凭据无效或已过期", 403: "没有访问权限", 404: "接口不存在，请检查地址及网关版本", 429: "请求过于频繁，请稍后再试"]
             throw AppError.message(message[code] ?? "请求失败（HTTP \(code)），请检查服务状态")
         }
@@ -54,6 +60,20 @@ struct APIClient {
     func gateway<T: Decodable>(path: [String], query: [URLQueryItem] = []) async throws -> T {
         try await send(endpoint(settings.gatewayURL, path: path, query: query),
                        token: KeychainStore.read("gatewayToken"), header: "Authorization")
+    }
+    func prepareSubmission(mediaID: Int, resourceID: String, destinationID: String) async throws -> SubmissionQuote {
+        struct Body: Encodable { let mediaID: Int; let resourceID: String; let destinationID: String }
+        let data = try JSONEncoder().encode(Body(mediaID: mediaID, resourceID: resourceID, destinationID: destinationID))
+        return try await send(endpoint(settings.gatewayURL, path: ["v1", "submission-quotes"]), token: KeychainStore.read("gatewayToken"), header: "Authorization", method: "POST", body: data)
+    }
+    func confirmSubmission(quote: SubmissionQuote, requestID: String) async throws -> SubmissionReceipt {
+        struct Body: Encodable { let quoteId: String; let requestId: String; let confirmedPoints: Double }
+        let data = try JSONEncoder().encode(Body(quoteId: quote.quoteId, requestId: requestID, confirmedPoints: quote.points))
+        // The server may spend time unlocking and submitting; do not cut it off early.
+        return try await send(endpoint(settings.gatewayURL, path: ["v1", "submissions"]), token: KeychainStore.read("gatewayToken"), header: "Authorization", method: "POST", body: data, timeout: 90)
+    }
+    func submissionStatus(_ id: String) async throws -> SubmissionReceipt {
+        try await gateway(path: ["v1", "submissions", id])
     }
     func submit(resourceID: String) async throws -> DownloadTask {
         throw AppError.message("真实下载尚未启用。本次只保存目录选择，不会解锁、扣积分或提交任务。")

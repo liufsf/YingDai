@@ -69,6 +69,27 @@ struct SaveDestination: Identifiable, Codable, Hashable {
         .init(id: "variety", label: "综艺", path: "/离线/综艺")
     ]
 }
+struct SubmissionQuote: Codable, Identifiable {
+    let quoteId: String
+    let expiresAt: Double
+    let mediaID: Int
+    let resourceID: String
+    let title: String
+    let points: Double
+    let destination: SaveDestination
+    let alreadyUnlocked: Bool
+    var id: String { quoteId }
+}
+struct SubmissionReceipt: Codable, Identifiable {
+    let taskId: String
+    let status: String
+    let title: String
+    let destination: SaveDestination
+    var chargedPoints: Double? = nil
+    var remoteTaskId: String? = nil
+    var message: String? = nil
+    var id: String { taskId }
+}
 struct AppSettings: Codable {
     var embyURL = ""
     var embyUserID = ""

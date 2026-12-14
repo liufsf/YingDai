@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import Foundation
 
-// iOS 17+, Swift 5. Store methods are read-only except explicit local saveMedia.
+// iOS 17+, Swift 5. Submission writes require an explicit final user confirmation.
 @MainActor
 struct YDSearchView: View {
     @EnvironmentObject private var store: LibraryStore
@@ -23,6 +23,8 @@ struct YDSearchView: View {
     @State private var error: String?
     @State private var notice: String?
     @State private var selectedResource: SearchResult?
+    @State private var selectedResourceMediaID: Int?
+    @State private var submissionInFlight = false
     @State private var resolution = "全部"
     @State private var pan = "全部"
     @State private var freeOnly = false
@@ -67,7 +69,7 @@ struct YDSearchView: View {
         .navigationBarTitleDisplayMode(.large)
         .ydErrorAlert($error)
         .sheet(item: $selectedResource) { result in
-            YDResourceDestinationSheet(resource: result) { message in notice = message }
+            YDResourceDestinationSheet(mediaID: movie?.id ?? 0, resource: result, inFlight: $submissionInFlight) { message in notice = message }
                 .environmentObject(store)
         }
         .onChange(of: store.isDemo) { _, _ in reset() }
@@ -325,6 +327,7 @@ struct YDSearchView: View {
     }
 
     private func reset() {
+        guard !submissionInFlight else { return }  // Never drop a sheet mid-submit.
         cancelWork(); candidates = []; movie = nil; resources = []; searched = false
         selectedResource = nil; error = nil; notice = nil; checked = nil; saved = false
         detailError = nil; resourceError = nil
@@ -389,18 +392,32 @@ private struct YDSearchResourceCard: View {
 struct YDResourceDestinationSheet: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
+    let mediaID: Int
     let resource: SearchResult
-    let onSaved: (String) -> Void
-    @State private var selectedID: String?
-    @State private var capabilityMessage = "正在读取网关能力；真实提交始终禁用。"
-    @State private var localError: String?
-    @State private var savedMessage: String?
+    @Binding var inFlight: Bool
+    let onNotice: (String) -> Void
 
-    init(resource: SearchResult, onSaved: @escaping (String) -> Void) {
-        self.resource = resource; self.onSaved = onSaved
+    @State private var selectedID: String?
+    @State private var capability: GatewayCapabilities?
+    @State private var capabilityMessage = "正在读取网关能力…"
+    @State private var quote: SubmissionQuote?
+    @State private var requestID: String?
+    @State private var receipt: SubmissionReceipt?
+    @State private var unknown = false
+    @State private var working = false
+    @State private var error: String?
+    @State private var showPayConfirm = false
+
+    init(mediaID: Int, resource: SearchResult, inFlight: Binding<Bool>, onNotice: @escaping (String) -> Void) {
+        self.mediaID = mediaID
+        self.resource = resource
+        self._inFlight = inFlight
+        self.onNotice = onNotice
         let remembered = UserDefaults.standard.string(forKey: "YD.search.destination")
         _selectedID = State(initialValue: SaveDestination.presets.first(where: { $0.id == remembered })?.id)
     }
+
+    private var canSubmit: Bool { capability?.submit == true && !store.isDemo && mediaID > 0 }
 
     var body: some View {
         NavigationStack {
@@ -408,71 +425,228 @@ struct YDResourceDestinationSheet: View {
                 YDBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        if store.isDemo { YDBadge(text: "演示模式 · 不联网") }
-                        Text(resource.title).font(.headline).textSelection(.enabled)
-                        Text("解锁费用：\(YDSearchFormat.cost(resource.unlockPoints))").font(.subheadline)
-                        Text("费用仅展示已知字段；未知不代表免费。不解锁、不下载、不自动提交。")
-                            .font(.caption).foregroundStyle(YDTheme.muted)
-                        Text("PureBot 预设目录 · \(SaveDestination.presets.count) 项").font(.headline)
-                        Text("已记住的目录仅作预选，请手动保存。完整路径如下：").font(.caption).foregroundStyle(YDTheme.muted)
-                        ForEach(SaveDestination.presets) { destination in
-                            Button {
-                                selectedID = destination.id; savedMessage = nil
-                            } label: {
-                                YDCard {
-                                    HStack(alignment: .top) {
-                                        Image(systemName: selectedID == destination.id ? "checkmark.circle.fill" : "circle")
-                                            .foregroundStyle(YDTheme.gold)
-                                        VStack(alignment: .leading, spacing: 7) {
-                                            Text(destination.label).font(.subheadline.bold())
-                                            Text(destination.path).font(.caption.monospaced())
-                                                .foregroundStyle(YDTheme.muted).fixedSize(horizontal: false, vertical: true)
-                                        }
-                                        Spacer(minLength: 0)
-                                    }
-                                }
-                            }.buttonStyle(.plain)
-                        }
+                        header
+                        destinations
+                        if let quote { quoteCard(quote) } else if !unknown { fetchButton }
+                        if unknown { unknownCard }
+                        if let receipt { receiptCard(receipt) }
                         Text(capabilityMessage).font(.caption).foregroundStyle(YDTheme.gold)
-                        Button("保存目录（仅本地）") { saveDirectory() }
-                            .buttonStyle(YDPrimaryButtonStyle()).disabled(selectedID == nil)
-                        if let savedMessage { Text(savedMessage).font(.subheadline).foregroundStyle(YDTheme.success) }
-                        Button("真实提交已禁用") {}.buttonStyle(YDPrimaryButtonStyle()).disabled(true)
-                        Text("本次仅记录目录偏好；不会发送任何提交请求，也不会创建下载任务。")
-                            .font(.caption).foregroundStyle(YDTheme.muted)
+                        Text("提交后进入 115 离线任务；「已受理」不等于下载完成，也不等于已入库。费用以服务端复核为准，超时不自动重试。")
+                            .font(.caption2).foregroundStyle(YDTheme.muted)
                     }.padding(20)
                 }
             }
             .foregroundStyle(YDTheme.text)
-            .navigationTitle("选择版本与目录").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.tint(YDTheme.gold) } }
-            .ydErrorAlert($localError)
+            .navigationTitle("选择目录并提交")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }.tint(YDTheme.gold).disabled(working)
+                }
+            }
+            .interactiveDismissDisabled(working)
+            .ydErrorAlert($error)
             .task(id: "\(store.isDemo)|\(store.settings.gatewayURL)") { await readCapabilities() }
+            .confirmationDialog("确认支付并提交？", isPresented: $showPayConfirm, titleVisibility: .visible) {
+                Button(payTitle, role: .destructive) { submit() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                if let quote {
+                    Text("将从影巢额度扣除 \(fee(quote)) 并转存到「\(quote.destination.label)」\n\(quote.destination.path)\n此操作不会自动重试。")
+                }
+            }
+        }
+        .onChange(of: working) { _, value in inFlight = value }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if store.isDemo { YDBadge(text: "演示模式 · 不联网") }
+            Text(resource.title).font(.headline).textSelection(.enabled)
+            Text("搜索结果标注费用：\(YDSearchFormat.cost(resource.unlockPoints))").font(.subheadline)
+            Text("未知费用不视为免费，未知费用无法提交。").font(.caption).foregroundStyle(YDTheme.muted)
         }
     }
 
-    private func saveDirectory() {
-        guard let destination = SaveDestination.presets.first(where: { $0.id == selectedID }) else {
-            localError = "请选择有效预设目录"; return
+    private var destinations: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("PureBot 预设目录 · \(SaveDestination.presets.count) 项").font(.headline)
+            ForEach(SaveDestination.presets) { destination in
+                Button {
+                    guard selectedID != destination.id else { return }
+                    selectedID = destination.id
+                    quote = nil
+                    receipt = nil
+                    unknown = false
+                } label: {
+                    YDCard {
+                        HStack(alignment: .top) {
+                            Image(systemName: selectedID == destination.id ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(YDTheme.gold)
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text(destination.label).font(.subheadline.bold())
+                                Text(destination.path).font(.caption.monospaced())
+                                    .foregroundStyle(YDTheme.muted).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }.buttonStyle(.plain).disabled(working)
+            }
         }
-        UserDefaults.standard.set(destination.id, forKey: "YD.search.destination")
-        savedMessage = "目录选择已保存，未提交\n\(destination.path)"
-        onSaved("目录选择已保存，未提交 · \(destination.label)")
+    }
+
+    private var fetchButton: some View {
+        Button(working ? "正在获取费用…" : "获取费用并核对") { Task { await fetchQuote() } }
+            .buttonStyle(YDPrimaryButtonStyle())
+            .disabled(!canSubmit || selectedID == nil || working)
+    }
+
+    private func quoteCard(_ quote: SubmissionQuote) -> some View {
+        YDCard {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(quote.title).font(.subheadline.bold())
+                Text(quote.alreadyUnlocked ? "已解锁过，本次不再扣费" : "预计扣除 \(fee(quote))")
+                    .font(.headline).foregroundStyle(YDTheme.gold)
+                Text("\(quote.destination.label) · \(quote.destination.path)")
+                    .font(.caption.monospaced()).foregroundStyle(YDTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(expiryText(quote)).font(.caption).foregroundStyle(YDTheme.muted)
+                Button(payTitle) { showPayConfirm = true }
+                    .buttonStyle(YDPrimaryButtonStyle()).disabled(working)
+                Button("重新获取费用") { Task { await fetchQuote() } }
+                    .font(.caption).tint(YDTheme.gold).disabled(working)
+            }
+        }
+    }
+
+    private var unknownCard: some View {
+        YDCard {
+            VStack(alignment: .leading, spacing: 9) {
+                Text("结果未知").font(.headline).foregroundStyle(YDTheme.gold)
+                Text("上一次提交的结果无法确认。请勿再次付费；先查询，必要时到 OneStrm 核对。")
+                    .font(.caption).foregroundStyle(YDTheme.muted)
+                Button(working ? "正在查询…" : "按请求 ID 查询结果") { Task { await refreshStatus() } }
+                    .buttonStyle(.bordered).tint(YDTheme.gold)
+                    .disabled(working || (receipt?.taskId ?? requestID) == nil)
+            }
+        }
+    }
+
+    private func receiptCard(_ receipt: SubmissionReceipt) -> some View {
+        YDCard {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(statusText(receipt.status)).font(.headline)
+                if let charged = receipt.chargedPoints, charged > 0 {
+                    Text("已扣 \(String(format: "%g", charged)) 积分").font(.caption)
+                }
+                Text("\(receipt.destination.label) · \(receipt.destination.path)")
+                    .font(.caption.monospaced()).foregroundStyle(YDTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let remote = receipt.remoteTaskId { Text("115 任务：\(remote)").font(.caption2).foregroundStyle(YDTheme.muted) }
+                if let message = receipt.message { Text(message).font(.caption2).foregroundStyle(YDTheme.muted) }
+                Button(working ? "正在查询…" : "刷新任务状态") { Task { await refreshStatus() } }
+                    .buttonStyle(.bordered).tint(YDTheme.gold).disabled(working)
+            }
+        }
+    }
+
+    private var payTitle: String {
+        guard let quote else { return "确认并提交" }
+        return quote.alreadyUnlocked || quote.points == 0 ? "确认解锁并提交" : "确认支付 \(fee(quote)) 并提交"
+    }
+
+    private func fee(_ quote: SubmissionQuote) -> String {
+        quote.points == 0 ? "0 积分" : "\(String(format: "%g", quote.points)) 积分"
+    }
+
+    private func expiryText(_ quote: SubmissionQuote) -> String {
+        let remaining = quote.expiresAt - Date().timeIntervalSince1970
+        guard remaining > 0 else { return "报价已过期，请重新获取" }
+        return "报价 \(Int(remaining / 60) + 1) 分钟内有效；过期需重新核对"
+    }
+
+    private func statusText(_ status: String) -> String {
+        switch status {
+        case "unlocking": return "正在解锁 · 请勿重复提交"
+        case "unlocked": return "已解锁 · 等待转存"
+        case "submitting": return "正在提交转存 · 请勿重复提交"
+        case "accepted": return "转存已受理 · 不代表下载完成"
+        case "unlock_unknown": return "解锁结果未知 · 请人工核查"
+        case "submit_unknown": return "已解锁，转存结果未知 · 请人工核查"
+        default: return status
+        }
+    }
+
+    private func remember(_ requestID: String) {
+        // Only the opaque request identifier and the gateway origin; never a link or token.
+        UserDefaults.standard.set("\(store.settings.gatewayURL)|\(requestID)", forKey: "YD.submit.request")
+    }
+
+    private func fetchQuote() async {
+        guard let destinationID = selectedID, canSubmit else { return }
+        working = true; error = nil; quote = nil; receipt = nil; unknown = false
+        do {
+            let fresh = try await store.prepareSubmission(mediaID: mediaID, resourceID: resource.id, destinationID: destinationID)
+            guard fresh.mediaID == mediaID, fresh.resourceID == resource.id, fresh.destination.id == destinationID else {
+                throw AppError.message("报价与所选影片或目录不一致，已拒绝")
+            }
+            guard fresh.points.isFinite, fresh.points >= 0 else { throw AppError.message("服务端费用未知，无法提交") }
+            quote = fresh
+            requestID = UUID().uuidString  // One request id per quote: stable for safe retries.
+            UserDefaults.standard.set(destinationID, forKey: "YD.search.destination")
+        } catch {
+            self.error = YDSearchFormat.message(error)
+        }
+        working = false
+    }
+
+    private func submit() {
+        guard let quote, let requestID else { return }
+        remember(requestID)
+        working = true; error = nil; unknown = false
+        Task {
+            do {
+                let result = try await store.confirmSubmission(quote: quote, requestID: requestID)
+                receipt = result
+                self.quote = nil
+                onNotice("已提交到「\(result.destination.label)」· \(statusText(result.status))")
+            } catch {
+                // A failed or timed-out POST may still have charged. Never resend.
+                unknown = true
+                self.error = "提交结果未知，请勿重复提交。可点「按请求 ID 查询结果」核对。\n" + YDSearchFormat.message(error)
+            }
+            working = false
+        }
+    }
+
+    private func refreshStatus() async {
+        guard let id = receipt?.taskId ?? requestID else { return }
+        working = true; error = nil
+        do {
+            let result = try await store.submissionStatus(id)
+            receipt = result
+            unknown = false
+        } catch {
+            self.error = YDSearchFormat.message(error)
+        }
+        working = false
     }
 
     private func readCapabilities() async {
-        guard !store.isDemo else { capabilityMessage = "演示模式不读取远端能力，真实提交禁用。"; return }
+        guard !store.isDemo else { capabilityMessage = "演示模式不读取远端能力，提交不可用。"; return }
         let gateway = store.settings.gatewayURL
-        capabilityMessage = "正在读取网关能力；真实提交始终禁用。"
+        capabilityMessage = "正在读取网关能力…"
         do {
-            let capability = try await store.capabilities()
+            let value = try await store.capabilities()
             guard !Task.isCancelled, !store.isDemo, gateway == store.settings.gatewayURL else { return }
-            capabilityMessage = capability.submit
-                ? "网关允许提交，但本次版本安全锁定：真实提交始终禁用。"
-                : "网关 capabilities.submit = false：服务未开放提交，最终提交已禁用。"
+            capability = value
+            capabilityMessage = value.submit
+                ? "网关已开放真实提交（版本 \(value.version ?? "未知")）。"
+                : "网关未开放提交（capabilities.submit = false）：只能选择目录，无法解锁或提交。"
         } catch {
             guard !Task.isCancelled, !store.isDemo, gateway == store.settings.gatewayURL else { return }
-            capabilityMessage = "无法确认网关能力：\(YDSearchFormat.message(error))。真实提交已禁用。"
+            capabilityMessage = "无法确认网关能力：\(YDSearchFormat.message(error))。提交不可用。"
         }
     }
 }

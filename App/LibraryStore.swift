@@ -139,6 +139,19 @@ import Combine
         if isDemo { return GatewayCapabilities(library: false, search: true, submit: false, paidUnlock: false, progress: "demo", version: "演示") }
         return try await APIClient(settings: settings).gateway(path: ["v1", "capabilities"])
     }
+    func prepareSubmission(mediaID: Int, resourceID: String, destinationID: String) async throws -> SubmissionQuote {
+        guard !isDemo else { throw AppError.message("演示模式禁止真实报价和提交") }
+        return try await APIClient(settings: settings).prepareSubmission(mediaID: mediaID, resourceID: resourceID, destinationID: destinationID)
+    }
+    func confirmSubmission(quote: SubmissionQuote, requestID: String) async throws -> SubmissionReceipt {
+        guard !isDemo else { throw AppError.message("演示模式禁止真实提交") }
+        guard quote.points.isFinite, quote.points >= 0, quote.expiresAt > Date().timeIntervalSince1970 else { throw AppError.message("报价已过期或费用无效，请重新核对") }
+        return try await APIClient(settings: settings).confirmSubmission(quote: quote, requestID: requestID)
+    }
+    func submissionStatus(_ id: String) async throws -> SubmissionReceipt {
+        guard !isDemo else { throw AppError.message("演示模式不查询真实任务") }
+        return try await APIClient(settings: settings).submissionStatus(id)
+    }
     func connectionReport() async -> [String] {
         guard !isDemo else { return ["演示模式：未连接真实服务"] }
         let api = APIClient(settings: settings)
