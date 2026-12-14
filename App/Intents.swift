@@ -86,12 +86,13 @@ struct SearchResourcesIntent: AppIntent {
     static var openAppWhenRun = false
 
     @Parameter(title: "片名") var query: String
-    @Parameter(title: "类型") var kind: YDMediaKind = .movie
+    @Parameter(title: "类型") var kind: YDMediaKind?
     @Parameter(title: "季（仅剧集，留空为全部季）") var season: Int?
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         let store = LibraryStore.shared
-        let resolved = try await store.resolveForIntent(query: query, kind: kind.mediaKind, season: kind == .tv ? season : nil)
+        let chosen: YDMediaKind = kind ?? .movie
+        let resolved = try await store.resolveForIntent(query: query, kind: chosen.mediaKind, season: chosen == .tv ? season : nil)
         let lines = resolved.items.prefix(8).enumerated().map { index, item -> String in
             var parts = ["\(index + 1).", item.quality.isEmpty ? "未知画质" : item.quality]
             if !item.size.isEmpty { parts.append(item.size) }
@@ -111,14 +112,15 @@ struct QuoteSubmissionIntent: AppIntent {
     static var openAppWhenRun = false
 
     @Parameter(title: "片名") var query: String
-    @Parameter(title: "类型") var kind: YDMediaKind = .movie
+    @Parameter(title: "类型") var kind: YDMediaKind?
     @Parameter(title: "季（仅剧集，留空为全部季）") var season: Int?
     @Parameter(title: "第几个资源", default: 1) var index: Int
     @Parameter(title: "保存目录") var destination: YDDestination
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog & ReturnsValue<String> {
         let store = LibraryStore.shared
-        let resolved = try await store.resolveForIntent(query: query, kind: kind.mediaKind, season: kind == .tv ? season : nil)
+        let chosen: YDMediaKind = kind ?? .movie
+        let resolved = try await store.resolveForIntent(query: query, kind: chosen.mediaKind, season: chosen == .tv ? season : nil)
         guard index >= 1, index <= resolved.items.count else {
             return .result(value: "", dialog: "资源序号超出范围：只有 \(resolved.items.count) 个资源。")
         }
