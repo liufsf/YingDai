@@ -95,14 +95,14 @@ struct SearchResourcesIntent: AppIntent {
         let chosen: YDMediaKind = kind ?? .movie
         let resolved = try await store.resolveForIntent(query: query, kind: chosen.mediaKind, season: chosen == .tv ? season : nil)
         let lines = resolved.items.prefix(8).enumerated().map { index, item -> String in
-            var parts = ["\(index + 1).", item.quality.isEmpty ? "未知画质" : item.quality]
-            if !item.size.isEmpty { parts.append(item.size) }
-            if let points = item.unlockPoints { parts.append("需 \(ydPointsText(points)) 积分") }
-            let pan = item.panType ?? ""
-            parts.append(pan.isEmpty ? "未知网盘" : pan)
-            return parts.joined(separator: " · ")
+            let quality = item.quality.isEmpty ? "画质未知" : item.quality
+            let size = item.size.isEmpty ? "" : " · \(item.size)"
+            let points: String
+            if let value = item.unlockPoints { points = " · \(ydPointsText(value)) 积分" }
+            else { points = " · 积分未知" }
+            return "No.\(index + 1)  \(quality)\(size)\(points)"
         }
-        let summary = "\(resolved.media.title) 共 \(resolved.items.count) 个资源：\n" + lines.joined(separator: "\n")
+        let summary = "\(resolved.media.title) · 共 \(resolved.items.count) 个资源\n" + lines.joined(separator: "\n")
         return .result(dialog: "\(summary)")
     }
 }
@@ -194,13 +194,13 @@ struct TaskStatusIntent: AppIntent {
         let receipt = try await store.submissionStatus(identifier.trimmingCharacters(in: .whitespacesAndNewlines))
         let stage: String
         switch receipt.liveStatus {
-        case "success": stage = "115 已转存成功" + (receipt.livePath.map { " · 保存到 \($0)" } ?? "")
-        case "failed": stage = "115 转存失败" + (receipt.liveMessage.map { " · \($0)" } ?? "")
+        case "success": stage = "115 已转存成功" + (receipt.livePath.map { "\n保存到 \($0)" } ?? "")
+        case "failed": stage = "115 转存失败" + (receipt.liveMessage.map { "\n\($0)" } ?? "")
         case "running": stage = "115 正在处理"
         case "pending": stage = "115 排队中"
         default: stage = receipt.status
         }
-        return .result(dialog: "\(receipt.title)：\(stage)")
+        return .result(dialog: "\(receipt.title)\n\(stage)")
     }
 }
 
