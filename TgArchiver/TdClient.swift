@@ -210,6 +210,25 @@ final class TdClient: ObservableObject {
     }
 }
 
+// MARK: - API 凭据（my.telegram.org 申请，用户自填）
+
+enum ApiCredentials {
+    static var apiId: Int {
+        if let s = UserDefaults.standard.string(forKey: "tg_api_id"), let v = Int(s), v > 0 { return v }
+        let s = Bundle.main.object(forInfoDictionaryKey: "TdApiId") as? String ?? ""
+        return Int(s) ?? 0
+    }
+    static var apiHash: String {
+        if let s = UserDefaults.standard.string(forKey: "tg_api_hash"), !s.isEmpty { return s }
+        return Bundle.main.object(forInfoDictionaryKey: "TdApiHash") as? String ?? ""
+    }
+    static var isConfigured: Bool { apiId > 0 && !apiHash.isEmpty }
+    static func save(id: String, hash: String) {
+        UserDefaults.standard.set(id.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "tg_api_id")
+        UserDefaults.standard.set(hash.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "tg_api_hash")
+    }
+}
+
 // MARK: - 授权流程辅助
 
 final class AuthController: ObservableObject {
@@ -277,8 +296,8 @@ final class AuthController: ObservableObject {
     }
 
     private func sendParameters() async {
-        let apiId = Bundle.main.object(forInfoDictionaryKey: "TdApiId") as? String ?? "0"
-        let apiHash = Bundle.main.object(forInfoDictionaryKey: "TdApiHash") as? String ?? ""
+        let apiId = ApiCredentials.apiId
+        let apiHash = ApiCredentials.apiHash
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dbPath = docs.appendingPathComponent("tddb").path
         try? FileManager.default.createDirectory(atPath: dbPath, withIntermediateDirectories: true)
@@ -291,7 +310,7 @@ final class AuthController: ObservableObject {
             "files_directory": files,
             "use_message_database": true,
             "use_secret_chats": false,
-            "api_id": Int(apiId) ?? 0,
+            "api_id": apiId,
             "api_hash": apiHash,
             "system_language_code": "en",
             "device_model": "iPhone",

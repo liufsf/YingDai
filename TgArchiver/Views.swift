@@ -10,16 +10,55 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var auth = AuthController()
     @ObservedObject private var engine = ArchiveEngine.shared
+    @State private var configured = ApiCredentials.isConfigured
 
     var body: some View {
         Group {
-            if auth.isLoggedIn {
+            if !configured {
+                ApiSetupView { configured = true }
+            } else if auth.isLoggedIn {
                 ChannelListView(auth: auth)
             } else {
                 LoginFlowView(auth: auth)
             }
         }
-        .onAppear { auth.boot() }
+        .onAppear { if configured { auth.boot() } }
+        .onChange(of: configured) { _, new in
+            if new { auth.boot() }
+        }
+    }
+}
+
+// MARK: - 首次设置：api_id / api_hash
+
+struct ApiSetupView: View {
+    var onDone: () -> Void
+    @State private var apiIdText = ""
+    @State private var apiHash = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("需要先在 my.telegram.org 用你的 Telegram 手机号登录 → API development tools 创建一个应用，把得到的 api_id 和 api_hash 填到下面。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("API 凭据") {
+                    TextField("api_id（纯数字）", text: $apiIdText)
+                        .keyboardType(.numberPad)
+                    SecureField("api_hash", text: $apiHash)
+                }
+                Section {
+                    Button("保存并开始登录") {
+                        ApiCredentials.save(id: apiIdText, hash: apiHash)
+                        onDone()
+                    }
+                    .disabled(Int(apiIdText) ?? 0 <= 0 || apiHash.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .navigationTitle("初始设置")
+        }
     }
 }
 
