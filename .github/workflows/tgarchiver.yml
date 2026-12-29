@@ -53,8 +53,10 @@ jobs:
           mkdir -p dist/Payload
           cp -R build/TgArchiver.xcarchive/Products/Applications/TgArchiver.app dist/Payload/
           cd dist
-          ditto -c -k --keepParent Payload TgArchiver-0.1.0-unsigned.ipa
-          shasum -a 256 TgArchiver-0.1.0-unsigned.ipa > SHA256SUMS
+          VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Payload/TgArchiver.app/Info.plist)
+          IPA="TgArchiver-${VER}-unsigned.ipa"
+          ditto -c -k --keepParent Payload "$IPA"
+          shasum -a 256 "$IPA" > SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         if: always()
