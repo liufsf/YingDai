@@ -228,7 +228,7 @@ final class ChannelDetailViewModel: ObservableObject {
         progress = "启动中…"
         await ArchiveEngine.shared.archive(channel: channel, limit: limit,
                                            downloadMedia: downloadMedia) { msg in
-            Task { @MainActor in self.progress = msg }
+            DispatchQueue.main.async { self.progress = msg }
         }
         running = false
         if let e = ArchiveEngine.shared.lastError { error = e }

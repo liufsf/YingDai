@@ -111,7 +111,6 @@ final class TdClient: ObservableObject {
         while running {
             let resp = td_json_client_receive(client, 0.5)
             guard let r = resp else { continue }
-            defer { td_json_client_free(r) }
             let str = String(cString: r)
             guard let data = str.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -146,10 +145,6 @@ final class TdClient: ObservableObject {
         }
     }
 
-    private func td_json_client_free(_ p: UnsafeMutablePointer<CChar>) {
-        free(p)
-    }
-
     // MARK: 发送与等待
 
     @discardableResult
@@ -159,7 +154,6 @@ final class TdClient: ObservableObject {
               let str = String(data: data, encoding: .utf8) else { return nil }
         let resp = str.withCString { td_json_client_execute(c, $0) }
         guard let r = resp else { return nil }
-        defer { free(r) }
         let out = String(cString: r)
         return (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
     }
@@ -187,13 +181,11 @@ final class TdClient: ObservableObject {
 
             // 超时兜底
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                self?.lock.lock()
-                if let c = self?.pending.removeValue(forKey: extra) {
-                    self?.lock.unlock()
-                    c.resume(throwing: TdError.timeout)
-                } else {
-                    self?.lock.unlock()
-                }
+                guard let self = self else { return }
+                self.lock.lock()
+                let cont = self.pending.removeValue(forKey: extra)
+                self.lock.unlock()
+                cont?.resume(throwing: TdError.timeout)
             }
         }
     }
