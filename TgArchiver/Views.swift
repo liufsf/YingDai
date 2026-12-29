@@ -15,9 +15,9 @@ struct ContentView: View {
     var body: some View {
         Group {
             if !configured {
-                ApiSetupView { configured = true }
+                ApiSetupView(isInitial: true) { configured = true }
             } else if auth.isLoggedIn {
-                LinkDownloadView()
+                ForwardView(auth: auth)
             } else {
                 LoginFlowView(auth: auth)
             }
@@ -29,12 +29,16 @@ struct ContentView: View {
     }
 }
 
-// MARK: - 首次设置：api_id / api_hash
+// MARK: - API 凭据设置（首次 / 设置页，回显已保存的值）
 
 struct ApiSetupView: View {
+    var isInitial: Bool = false
     var onDone: () -> Void = {}
     @State private var apiIdText = ""
     @State private var apiHash = ""
+    @State private var initialized = false
+
+    private var savedHashExists: Bool { !ApiCredentials.apiHash.isEmpty }
 
     var body: some View {
         NavigationStack {
@@ -48,20 +52,50 @@ struct ApiSetupView: View {
                     TextField("api_id（纯数字）", text: $apiIdText)
                         .keyboardType(.numberPad)
                         .autocorrectionDisabled()
-                    SecureField("api_hash", text: $apiHash)
+                    SecureField(savedHashExists ? "api_hash 已保存（留空保持不变）" : "api_hash", text: $apiHash)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                    if savedHashExists && apiHash.isEmpty {
+                        Label("已保存 api_hash（不显示，留空则继续沿用）", systemImage: "checkmark.seal")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
                 }
                 Section {
                     Button("保存") {
-                        ApiCredentials.save(id: apiIdText, hash: apiHash)
+                        let id = apiIdText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let h = apiHash.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let finalHash = h.isEmpty ? ApiCredentials.apiHash : h
+                        ApiCredentials.save(id: id, hash: finalHash)
                         onDone()
                     }
-                    .disabled(Int(apiIdText.trimmingCharacters(in: .whitespaces)) ?? 0 <= 0 || apiHash.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(saveDisabled)
                 }
             }
-            .navigationTitle("初始设置")
+            .navigationTitle(isInitial ? "初始设置" : "API 凭据")
+            .toolbar {
+                if !isInitial {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("关闭") { onDone() }
+                    }
+                }
+            }
+            .onAppear {
+                // 回显已保存的凭据（仅回显 api_id；api_hash 不显示具体值）
+                if !initialized {
+                    initialized = true
+                    let savedId = ApiCredentials.apiId
+                    if savedId > 0 { apiIdText = String(savedId) }
+                }
+            }
         }
+    }
+
+    private var saveDisabled: Bool {
+        let id = Int(apiIdText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let h = apiHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        if id <= 0 { return true }
+        return h.isEmpty && !savedHashExists
     }
 }
 
@@ -77,8 +111,13 @@ struct LoginFlowView: View {
         NavigationStack {
             Form {
                 Section("状态") {
-                    Text(statusText)
-                        .font(.callout)
+                    HStack(spacing: 8) {
+                        if !auth.isLoggedIn {
+                            ProgressView()
+                        }
+                        Text(statusText)
+                            .font(.callout)
+                    }
                 }
 
                 if auth.phoneNumberPrompt {
@@ -137,16 +176,30 @@ struct LoginFlowView: View {
     }
 }
 
-// MARK: - 链接下载主界面
+// MARK: - 转发到收藏夹主界面
 
-struct LinkDownloadView: View {
-    @StateObject private var vm = LinkDownloadViewModel()
+struct ForwardView: View {
+    @ObservedObject var auth: AuthController
+    @StateObject private var vm = ForwardViewModel()
     @State private var showSettings = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("消息链接") {
+                Section("登录账号") {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(auth.myDisplayName?.isEmpty == false ? auth.myDisplayName! : "已登录")
+                                .font(.callout)
+                            Text(accountLine)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("频道消息链接") {
                     TextField("https://t.me/频道名/123", text: $vm.linkText, axis: .vertical)
                         .lineLimit(1...3)
                         .textInputAutocapitalization(.never)
@@ -167,7 +220,7 @@ struct LinkDownloadView: View {
                     }
                 }
 
-                if vm.fetching {
+                if vm.fetching || vm.forwarding {
                     Section {
                         HStack(spacing: 8) {
                             ProgressView()
@@ -177,11 +230,18 @@ struct LinkDownloadView: View {
                 }
 
                 if let f = vm.fetched {
-                    Section("消息") {
+                    Section("消息预览") {
                         LabeledContent("频道", value: f.chatTitle.isEmpty ? "id:\(f.chatId)" : f.chatTitle)
                         ForEach(f.messages) { m in
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(m.dateString).font(.caption2).foregroundStyle(.secondary)
+                                HStack {
+                                    Text(m.dateString).font(.caption2).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Label(m.canForwardDirectly ? "可转发" : "受限·将重传",
+                                          systemImage: m.canForwardDirectly ? "arrowshape.turn.up.right" : "lock")
+                                        .font(.caption2)
+                                        .foregroundStyle(m.canForwardDirectly ? Color.green : Color.orange)
+                                }
                                 if !m.displayText.isEmpty {
                                     Text(m.displayText).font(.callout).lineLimit(8)
                                 }
@@ -190,46 +250,41 @@ struct LinkDownloadView: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 } else {
-                                    Text("无媒体").font(.caption).foregroundStyle(.secondary)
+                                    Text("纯文字消息").font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             .padding(.vertical, 2)
                         }
                     }
 
-                    if !f.mediaMessages.isEmpty {
-                        Section {
-                            Button {
-                                Task { await vm.download() }
-                            } label: {
-                                if vm.downloading {
-                                    HStack(spacing: 8) {
-                                        ProgressView()
-                                        Text("下载中 \(Int(vm.progress * 100))%")
-                                    }
-                                } else {
-                                    Label("下载媒体", systemImage: "arrow.down.circle")
+                    Section {
+                        Button {
+                            Task { await vm.forward() }
+                        } label: {
+                            if vm.forwarding {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text("转发中…")
                                 }
-                            }
-                            .disabled(vm.downloading)
-                            if vm.downloading {
-                                ProgressView(value: vm.progress)
+                            } else {
+                                Label("转发到收藏夹", systemImage: "paperplane.fill")
                             }
                         }
-                    } else {
-                        Section {
-                            Text("这条消息没有可下载的媒体").font(.caption).foregroundStyle(.secondary)
-                        }
+                        .disabled(vm.forwarding || vm.fetching)
+                        Text("会发送到当前账号的 Telegram「收藏夹」（Saved Messages）。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
-                if !vm.saved.isEmpty {
-                    Section("已保存（「文件」App → 我的 iPhone → 频道归档器）") {
-                        ForEach(vm.saved, id: \.self) { url in
-                            ShareLink(item: url) {
-                                Label(url.lastPathComponent, systemImage: "doc")
-                            }
-                        }
+                if let o = vm.outcome {
+                    Section("结果") {
+                        Label("已发送到收藏夹（\(o.mode)）", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(o.detail).font(.caption).foregroundStyle(.secondary)
+                        Text("打开 Telegram 即可在 Saved Messages / 收藏夹里看到。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -239,16 +294,23 @@ struct LinkDownloadView: View {
                     }
                 }
             }
-            .navigationTitle("链接下载")
+            .navigationTitle("转发到收藏夹")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
             }
             .sheet(isPresented: $showSettings) {
-                ApiSetupView { showSettings = false }
+                ApiSetupView(isInitial: false) { showSettings = false }
             }
         }
+    }
+
+    private var accountLine: String {
+        var parts: [String] = []
+        if let u = auth.myUsername, !u.isEmpty { parts.append("@\(u)") }
+        if let id = auth.myId { parts.append("id:\(id)") }
+        return parts.isEmpty ? "登录状态已保存" : parts.joined(separator: " · ")
     }
 
     private func sizeText(_ s: Int64?) -> String {
@@ -258,21 +320,19 @@ struct LinkDownloadView: View {
 }
 
 @MainActor
-final class LinkDownloadViewModel: ObservableObject {
+final class ForwardViewModel: ObservableObject {
     @Published var linkText = ""
     @Published var fetching = false
+    @Published var forwarding = false
     @Published var status = ""
     @Published var fetched: FetchedLinkMessage?
-    @Published var downloading = false
-    @Published var progress: Double = 0
-    @Published var saved: [URL] = []
+    @Published var outcome: ForwardOutcome?
     @Published var error: String?
 
     func parse() async {
         error = nil
-        saved = []
+        outcome = nil
         fetched = nil
-        progress = 0
         guard let link = ArchiveEngine.shared.parseMessageLink(linkText) else {
             error = LinkError.invalidLink.errorDescription
             return
@@ -290,19 +350,20 @@ final class LinkDownloadViewModel: ObservableObject {
         fetching = false
     }
 
-    func download() async {
+    func forward() async {
         guard let f = fetched else { return }
-        downloading = true
-        progress = 0
+        forwarding = true
         error = nil
+        outcome = nil
+        status = "转发中…"
         do {
-            let urls = try await ArchiveEngine.shared.downloadAll(fetched: f) { [weak self] p in
-                DispatchQueue.main.async { self?.progress = p }
+            let o = try await ArchiveEngine.shared.forwardToSaved(fetched: f) { [weak self] msg in
+                DispatchQueue.main.async { self?.status = msg }
             }
-            saved = urls
+            outcome = o
         } catch {
             self.error = error.localizedDescription
         }
-        downloading = false
+        forwarding = false
     }
 }

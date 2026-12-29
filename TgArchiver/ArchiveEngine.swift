@@ -2,8 +2,13 @@
 //  ArchiveEngine.swift
 //  TgChannelArchiver
 //
-//  按 Telegram 消息链接（t.me/...）读取单条消息并下载其媒体。
-//  不经过 forward 接口，直接 getMessage + downloadFile，因此 noforwards 频道也能取到原始文件。
+//  输入 Telegram 频道消息链接 → 把这条消息（含相册）转发到当前账号的收藏夹（Saved Messages）。
+//
+//  转发策略：
+//   1) 普通频道消息：forwardMessages(send_copy=false) 直接转发，保留来源频道。
+//   2) 不可直接转发但可复制（can_be_copied）：forwardMessages(send_copy=true)。
+//   3) 禁止转发/复制（频道开启「限制保存内容」）：下载媒体文件后用 sendMessage /
+//      sendMessageAlbum 以文件形式重新上传到收藏夹；纯文字消息重发文本。
 //
 
 import Foundation
@@ -12,7 +17,7 @@ enum LinkError: LocalizedError {
     case invalidLink
     case chatNotFound(String)
     case messageUnavailable(String)
-    case noMedia
+    case forwardFailed(String)
     case downloadFailed(String)
 
     var errorDescription: String? {
@@ -23,8 +28,8 @@ enum LinkError: LocalizedError {
             return "找不到频道：\(d)。请确认链接里的用户名正确。"
         case .messageUnavailable(let d):
             return "无法读取这条消息：\(d)\n（私密频道需先用本人账号加入；已删除或无权限的消息读不到）"
-        case .noMedia:
-            return "这条消息没有可下载的媒体。"
+        case .forwardFailed(let d):
+            return "转发失败：\(d)"
         case .downloadFailed(let d):
             return "下载失败：\(d)"
         }
@@ -35,15 +40,6 @@ final class ArchiveEngine {
     static let shared = ArchiveEngine()
     private let td = TdClient.shared
     private let fm = FileManager.default
-
-    // MARK: 目录
-
-    var downloadsDir: URL {
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let d = docs.appendingPathComponent("Downloads", isDirectory: true)
-        try? fm.createDirectory(at: d, withIntermediateDirectories: true)
-        return d
-    }
 
     // MARK: 链接解析
 
@@ -93,11 +89,9 @@ final class ArchiveEngine {
         }
 
         let username = parts[0]
-        // t.me/username/123 或 t.me/username/123/456（评论）
         if parts.count >= 2, let mid = Int64(parts[1]) {
             return MessageLink(target: .username(username), messageId: mid)
         }
-        // t.me/username?post=123
         if let post = url.queryItems?.first(where: { $0.name == "post" })?.value, let mid = Int64(post) {
             return MessageLink(target: .username(username), messageId: mid)
         }
@@ -114,7 +108,7 @@ final class ArchiveEngine {
         case .username(let u):
             do {
                 let r = try await td.requestChecked(["@type": "searchPublicChat", "username": u], timeout: 30)
-                guard let id = (r["id"] as? NSNumber)?.int64Value else { throw LinkError.chatNotFound(u) }
+                guard let id = r.int64("id") else { throw LinkError.chatNotFound(u) }
                 chatId = id
             } catch let e as LinkError {
                 throw e
@@ -174,8 +168,289 @@ final class ArchiveEngine {
             rawMessages.sort { ($0.int64("id") ?? 0) < ($1.int64("id") ?? 0) }
         }
 
-        let parsed = rawMessages.map { parseMessage($0, chatId: chatId) }
-        return FetchedLinkMessage(link: link, chatId: chatId, chatTitle: chatTitle, messages: parsed)
+        // 查询每条消息的转发属性
+        progress("检查消息属性…")
+        var flags: [Int64: (forward: Bool, copy: Bool)] = [:]
+        for m in rawMessages {
+            guard let mid = m.int64("id") else { continue }
+            if let p = try? await td.request(["@type": "getMessageProperties",
+                                              "chat_id": chatId,
+                                              "message_id": mid], timeout: 15),
+               (p["@type"] as? String) != "error" {
+                flags[mid] = (p.bool("can_be_forwarded") ?? true, p.bool("can_be_copied") ?? true)
+            }
+        }
+
+        let parsed = rawMessages.map { m -> LinkMessage in
+            let mid = m.int64("id") ?? 0
+            let f = flags[mid] ?? (true, true)
+            return parseMessage(m, chatId: chatId, canForward: f.forward, canCopy: f.copy)
+        }
+        return FetchedLinkMessage(link: link, chatId: chatId, chatTitle: chatTitle,
+                                  messages: parsed, rawMessages: rawMessages)
+    }
+
+    // MARK: 转发到收藏夹
+
+    func forwardToSaved(fetched: FetchedLinkMessage,
+                        progress: @escaping (String) -> Void = { _ in }) async throws -> ForwardOutcome {
+        let chatId = fetched.chatId
+        let messages = fetched.messages
+        guard !messages.isEmpty else { throw LinkError.messageUnavailable("空消息列表") }
+
+        progress("获取收藏夹…")
+        let me = try await td.requestChecked(["@type": "getMe"], timeout: 30)
+        guard let savedId = me.int64("id") else {
+            throw LinkError.forwardFailed("无法获取当前登录账号")
+        }
+
+        let ids = messages.map { $0.messageId }.sorted()
+        let allForwardable = messages.allSatisfy { $0.canForward }
+        let allCopyable = messages.allSatisfy { $0.canCopy }
+        var lastError = ""
+
+        if allForwardable {
+            progress("直接转发到收藏夹…")
+            if let err = await tryForward(from: chatId, ids: ids, to: savedId, sendCopy: false) {
+                lastError = err
+            } else {
+                return ForwardOutcome(mode: "直接转发",
+                                      detail: "已把 \(ids.count) 条消息转发到你的 Telegram 收藏夹（保留来源频道）。",
+                                      count: ids.count)
+            }
+        }
+
+        if allCopyable || !lastError.isEmpty {
+            progress("复制到收藏夹…")
+            if let err = await tryForward(from: chatId, ids: ids, to: savedId, sendCopy: true) {
+                lastError = err
+            } else {
+                return ForwardOutcome(mode: "复制",
+                                      detail: "频道限制直接转发，已把 \(ids.count) 条消息复制到收藏夹。",
+                                      count: ids.count)
+            }
+        }
+
+        // 频道禁止转发/复制：下载后重新上传到收藏夹
+        progress("频道限制转发，下载后重传到收藏夹…")
+        let n = try await reupload(rawMessages: fetched.rawMessages, to: savedId, progress: progress)
+        return ForwardOutcome(mode: "重传",
+                              detail: "该频道限制转发，已把 \(n) 条内容以文件形式重新上传到你的收藏夹。",
+                              count: n)
+    }
+
+    private func tryForward(from: Int64, ids: [Int64], to: Int64, sendCopy: Bool) async -> String? {
+        let req: [String: Any] = [
+            "@type": "forwardMessages",
+            "chat_id": to,
+            "topic_id": NSNull(),
+            "from_chat_id": from,
+            "message_ids": ids,
+            "options": sendOptions(),
+            "send_copy": sendCopy,
+            "remove_caption": false
+        ]
+        do {
+            let r = try await td.request(req, timeout: 90)
+            if (r["@type"] as? String) == "error" {
+                return r["message"] as? String ?? "转发失败"
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private func sendOptions() -> [String: Any] {
+        [
+            "@type": "messageSendOptions",
+            "suggested_post_info": NSNull(),
+            "disable_notification": false,
+            "from_background": false,
+            "protect_content": false,
+            "allow_paid_broadcast": false,
+            "paid_message_star_count": 0,
+            "update_order_of_installed_sticker_sets": false,
+            "scheduling_state": NSNull(),
+            "effect_id": 0,
+            "sending_id": 0,
+            "only_preview": false
+        ]
+    }
+
+    // 受限内容：下载媒体 → 以文档形式上传到收藏夹（保文件名 + 说明文字）
+    private func reupload(rawMessages: [[String: Any]], to savedId: Int64,
+                          progress: @escaping (String) -> Void) async throws -> Int {
+        var mediaContents: [[String: Any]] = []
+        var sent = 0
+
+        for m in rawMessages {
+            let content = m["content"] as? [String: Any] ?? [:]
+            let type = content["@type"] as? String ?? ""
+            let mid = m.int64("id") ?? 0
+
+            if type == "messageText" {
+                progress("重发文字消息…")
+                let input = inputText(from: content)
+                do {
+                    _ = try await td.requestChecked(sendMessageRequest(to: savedId, content: input), timeout: 60)
+                    sent += 1
+                } catch {
+                    throw LinkError.forwardFailed("文字消息重传失败：\(error.localizedDescription)")
+                }
+                continue
+            }
+
+            guard let info = mediaFileInfo(of: content, messageId: mid) else {
+                throw LinkError.forwardFailed("暂不支持重传该类型消息（\(type)）")
+            }
+
+            progress("下载 \(info.kind)：\(info.name)…")
+            let localPath = try await downloadToLocal(fileId: info.fileId, name: info.name)
+
+            let caption = formattedText(content["caption"])
+            let doc: [String: Any] = [
+                "@type": "inputDocument",
+                "document": ["@type": "inputFileLocal", "path": localPath],
+                "thumbnail": NSNull(),
+                "disable_content_type_detection": false
+            ]
+            let inputDoc: [String: Any] = [
+                "@type": "inputMessageDocument",
+                "document": doc,
+                "caption": caption
+            ]
+            mediaContents.append(inputDoc)
+        }
+
+        if mediaContents.count > 1 {
+            progress("上传 \(mediaContents.count) 个文件到收藏夹…")
+            let req: [String: Any] = [
+                "@type": "sendMessageAlbum",
+                "chat_id": savedId,
+                "topic_id": NSNull(),
+                "reply_to": NSNull(),
+                "options": sendOptions(),
+                "input_message_contents": mediaContents
+            ]
+            do {
+                _ = try await td.requestChecked(req, timeout: 120)
+                sent += mediaContents.count
+            } catch {
+                throw LinkError.forwardFailed("上传到收藏夹失败：\(error.localizedDescription)")
+            }
+        } else if let one = mediaContents.first {
+            progress("上传文件到收藏夹…")
+            do {
+                _ = try await td.requestChecked(sendMessageRequest(to: savedId, content: one), timeout: 120)
+                sent += 1
+            } catch {
+                throw LinkError.forwardFailed("上传到收藏夹失败：\(error.localizedDescription)")
+            }
+        }
+        return sent
+    }
+
+    private func sendMessageRequest(to chatId: Int64, content: [String: Any]) -> [String: Any] {
+        [
+            "@type": "sendMessage",
+            "chat_id": chatId,
+            "topic_id": NSNull(),
+            "reply_to": NSNull(),
+            "options": sendOptions(),
+            "reply_markup": NSNull(),
+            "input_message_content": content
+        ]
+    }
+
+    private func inputText(from content: [String: Any]) -> [String: Any] {
+        [
+            "@type": "inputMessageText",
+            "text": formattedText(content["text"]),
+            "link_preview_options": NSNull(),
+            "clear_draft": false
+        ]
+    }
+
+    private func formattedText(_ v: Any?) -> [String: Any] {
+        if let d = v as? [String: Any] {
+            let text = d["text"] as? String ?? ""
+            let entities = d["entities"] as? [[String: Any]] ?? []
+            return ["text": text, "entities": entities]
+        }
+        return ["text": "", "entities": []]
+    }
+
+    private func mediaFileInfo(of content: [String: Any],
+                               messageId: Int64) -> (fileId: Int, name: String, kind: String)? {
+        let type = content["@type"] as? String ?? ""
+
+        func pick(_ key: String, _ kind: String, _ ext: String) -> (fileId: Int, name: String, kind: String)? {
+            guard let obj = content[key] as? [String: Any],
+                  let f = obj["file"] as? [String: Any],
+                  let id = f.int32("id") else { return nil }
+            var name = obj["file_name"] as? String ?? ""
+            if name.isEmpty { name = "\(messageId).\(ext)" }
+            return (Int(id), name, kind)
+        }
+
+        switch type {
+        case "messagePhoto":
+            if let photo = content["photo"] as? [String: Any],
+               let sizes = photo["sizes"] as? [[String: Any]], let last = sizes.last,
+               let s = last["photo"] as? [String: Any],
+               let f = s["file"] as? [String: Any],
+               let id = f.int32("id") {
+                return (Int(id), "\(messageId).jpg", "图片")
+            }
+            return nil
+        case "messageVideo": return pick("video", "视频", "mp4")
+        case "messageAnimation": return pick("animation", "动图", "mp4")
+        case "messageDocument": return pick("document", "文件", "bin")
+        case "messageAudio": return pick("audio", "音频", "mp3")
+        case "messageVoiceNote": return pick("voice_note", "语音", "ogg")
+        case "messageVideoNote": return pick("video_note", "圆视频", "mp4")
+        case "messageSticker": return pick("sticker", "贴纸", "webp")
+        default: return nil
+        }
+    }
+
+    // MARK: 下载到本地临时路径（供重传使用）
+
+    private func downloadToLocal(fileId: Int, name: String) async throws -> String {
+        _ = try? await td.request(["@type": "downloadFile",
+                                   "file_id": fileId,
+                                   "priority": 32,
+                                   "offset": 0,
+                                   "limit": 0,
+                                   "synchronous": false], timeout: 15)
+
+        for _ in 0..<3600 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let f = try? await td.request(["@type": "getFile", "file_id": fileId], timeout: 15) else { continue }
+            if (f["@type"] as? String) == "error" { continue }
+            guard let local = f["local"] as? [String: Any] else { continue }
+            let done = local.bool("is_downloading_completed") ?? false
+            let path = local["path"] as? String ?? ""
+            guard done, !path.isEmpty, fm.fileExists(atPath: path) else { continue }
+
+            let total = f.int64("size") ?? 0
+            // 大文件直接用 TDLib 缓存路径，避免再拷贝一份；小文件拷一份保留原始文件名
+            if total > 200 * 1024 * 1024 {
+                return path
+            }
+            let dir = fm.temporaryDirectory.appendingPathComponent("tg_reupload", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent(sanitize(name))
+            if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+            do {
+                try fm.copyItem(atPath: path, toPath: dest.path)
+                return dest.path
+            } catch {
+                throw LinkError.downloadFailed(error.localizedDescription)
+            }
+        }
+        throw LinkError.downloadFailed("等待下载超时")
     }
 
     // MARK: 消息解析
@@ -185,10 +460,11 @@ final class ArchiveEngine {
         return t["text"] as? String ?? ""
     }
 
-    private func parseMessage(_ m: [String: Any], chatId: Int64) -> LinkMessage {
+    private func parseMessage(_ m: [String: Any], chatId: Int64,
+                              canForward: Bool, canCopy: Bool) -> LinkMessage {
         let msgId = m.int64("id") ?? 0
         let date = Int(m.int64("date") ?? 0)
-        let isProtected = (m["has_message_protected_content"] as? Bool) ?? false
+        let isProtected = !canForward && !canCopy
         let content = m["content"] as? [String: Any] ?? [:]
         let type = content["@type"] as? String ?? ""
 
@@ -199,12 +475,14 @@ final class ArchiveEngine {
         var size: Int64?
         var fileId: Int?
 
-        func fileInfo(_ obj: [String: Any], defaultName: String, fallbackExt: String) {
+        func fileInfo(_ obj: [String: Any], fallbackExt: String) {
             guard let f = obj["file"] as? [String: Any],
-                  let id = (f["id"] as? NSNumber)?.intValue else { return }
-            fileId = id
+                  let id = f.int32("id") else { return }
+            fileId = Int(id)
             size = f.int64("size") ?? obj.int64("size")
-            name = obj["file_name"] as? String ?? "\(msgId)\(fallbackExt.isEmpty ? "" : "." + fallbackExt)"
+            var n = obj["file_name"] as? String ?? ""
+            if n.isEmpty { n = "\(msgId).\(fallbackExt)" }
+            name = n
         }
 
         switch type {
@@ -217,42 +495,38 @@ final class ArchiveEngine {
                let sizes = photo["sizes"] as? [[String: Any]], let last = sizes.last,
                let s = last["photo"] as? [String: Any],
                let f = s["file"] as? [String: Any],
-               let id = (f["id"] as? NSNumber)?.intValue {
-                fileId = id
+               let id = f.int32("id") {
+                fileId = Int(id)
                 size = f.int64("size")
                 name = "\(msgId).jpg"
             }
         case "messageVideo":
             caption = textOf(content["caption"])
             kind = "视频"
-            if let v = content["video"] as? [String: Any] { fileInfo(v, defaultName: "\(msgId).mp4", fallbackExt: "mp4") }
+            if let v = content["video"] as? [String: Any] { fileInfo(v, fallbackExt: "mp4") }
         case "messageAnimation":
             caption = textOf(content["caption"])
             kind = "动图"
-            if let a = content["animation"] as? [String: Any] { fileInfo(a, defaultName: "\(msgId).mp4", fallbackExt: "mp4") }
+            if let a = content["animation"] as? [String: Any] { fileInfo(a, fallbackExt: "mp4") }
         case "messageDocument":
             caption = textOf(content["caption"])
             kind = "文件"
-            if let d = content["document"] as? [String: Any] { fileInfo(d, defaultName: "\(msgId).bin", fallbackExt: "bin") }
+            if let d = content["document"] as? [String: Any] { fileInfo(d, fallbackExt: "bin") }
         case "messageAudio":
             caption = textOf(content["caption"])
             kind = "音频"
-            if let a = content["audio"] as? [String: Any] { fileInfo(a, defaultName: "\(msgId).mp3", fallbackExt: "mp3") }
+            if let a = content["audio"] as? [String: Any] { fileInfo(a, fallbackExt: "mp3") }
         case "messageVoiceNote":
             caption = textOf(content["caption"])
             kind = "语音"
-            if let v = content["voice_note"] as? [String: Any] { fileInfo(v, defaultName: "\(msgId).ogg", fallbackExt: "ogg") }
+            if let v = content["voice_note"] as? [String: Any] { fileInfo(v, fallbackExt: "ogg") }
         case "messageVideoNote":
             kind = "圆视频"
-            if let v = content["video_note"] as? [String: Any] { fileInfo(v, defaultName: "\(msgId).mp4", fallbackExt: "mp4") }
+            if let v = content["video_note"] as? [String: Any] { fileInfo(v, fallbackExt: "mp4") }
         case "messageSticker":
             kind = "贴纸"
-            if let s = content["sticker"] as? [String: Any] { fileInfo(s, defaultName: "\(msgId).webp", fallbackExt: "webp") }
-        case "messageAlbum":
-            caption = textOf(content["caption"])
-            kind = "相册"
+            if let s = content["sticker"] as? [String: Any] { fileInfo(s, fallbackExt: "webp") }
         default:
-            // 轮询/投票/位置等：无媒体文件
             if let c = content["caption"] { caption = textOf(c) }
             kind = nil
         }
@@ -260,72 +534,8 @@ final class ArchiveEngine {
         return LinkMessage(messageId: msgId, chatId: chatId, date: date,
                            text: text, caption: caption,
                            mediaKind: kind, fileName: name, fileSize: size,
-                           fileId: fileId, isProtected: isProtected)
-    }
-
-    // MARK: 下载
-
-    /// 下载 fetched 里所有带媒体的消息，返回保存后的本地文件 URL
-    func downloadAll(fetched: FetchedLinkMessage,
-                     onProgress: @escaping (Double) -> Void) async throws -> [URL] {
-        let media = fetched.mediaMessages
-        guard !media.isEmpty else { throw LinkError.noMedia }
-
-        let baseName = sanitize(fetched.chatTitle.isEmpty ? "chat_\(fetched.chatId)" : fetched.chatTitle)
-        let primary = fetched.messages.first?.messageId ?? 0
-        let folder = downloadsDir.appendingPathComponent("\(baseName)_\(primary)", isDirectory: true)
-        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
-
-        var urls: [URL] = []
-        let count = media.count
-        for (idx, item) in media.enumerated() {
-            guard let fid = item.fileId else { continue }
-            let base = item.fileName ?? "\(item.messageId).dat"
-            let name = count > 1 ? "\(item.messageId)_\(base)" : base
-            let dest = folder.appendingPathComponent(sanitize(name))
-            let url = try await download(fileId: fid, to: dest) { [weak self] d, t in
-                _ = self
-                let frac = t > 0 ? min(1.0, Double(d) / Double(t)) : 0
-                onProgress((Double(idx) + frac) / Double(count))
-            }
-            urls.append(url)
-        }
-        onProgress(1)
-        return urls
-    }
-
-    private func download(fileId: Int, to dest: URL,
-                          onProgress: @escaping (Int64, Int64) -> Void) async throws -> URL {
-        if fm.fileExists(atPath: dest.path) {
-            onProgress(1, 1)
-            return dest
-        }
-
-        _ = try? await td.request(["@type": "downloadFile",
-                                   "file_id": fileId,
-                                   "priority": 32,
-                                   "offset": 0,
-                                   "limit": 0,
-                                   "synchronous": false], timeout: 15)
-
-        for _ in 0..<3600 {
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard let f = try? await td.request(["@type": "getFile", "file_id": fileId], timeout: 15) else { continue }
-            guard let local = f["local"] as? [String: Any] else { continue }
-            let done = (local["is_downloading_completed"] as? Bool) ?? false
-            let path = local["path"] as? String ?? ""
-            let downloaded = local.int64("downloaded_size") ?? 0
-            let total = f.int64("size") ?? 0
-            onProgress(downloaded, total)
-            if done && !path.isEmpty && fm.fileExists(atPath: path) {
-                if path != dest.path {
-                    do { try fm.copyItem(atPath: path, toPath: dest.path) }
-                    catch { throw LinkError.downloadFailed(error.localizedDescription) }
-                }
-                return dest
-            }
-        }
-        throw LinkError.downloadFailed("等待超时")
+                           fileId: fileId, isProtected: isProtected,
+                           canForward: canForward, canCopy: canCopy)
     }
 
     private func sanitize(_ s: String) -> String {

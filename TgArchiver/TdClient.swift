@@ -102,9 +102,6 @@ final class TdClient: ObservableObject {
         t.stackSize = 1 << 20
         t.start()
         pollThread = t
-
-        // 发送 setTdlibParameters 之后等 TDLib 自己推进
-        // 参数在 configure() 里按需发
     }
 
     private func receiveLoop() {
@@ -223,19 +220,46 @@ final class TdClient: ObservableObject {
 // MARK: - API 凭据（my.telegram.org 申请，用户自填）
 
 enum ApiCredentials {
+    private static var fileURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("api_credentials.json")
+    }
+
+    private static func fileValues() -> (String, String) {
+        guard let data = try? Data(contentsOf: fileURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return ("", "") }
+        return (obj["api_id"] as? String ?? "", obj["api_hash"] as? String ?? "")
+    }
+
     static var apiId: Int {
         if let s = UserDefaults.standard.string(forKey: "tg_api_id"), let v = Int(s), v > 0 { return v }
+        if let v = Int(fileValues().0), v > 0 { return v }
         let s = Bundle.main.object(forInfoDictionaryKey: "TdApiId") as? String ?? ""
         return Int(s) ?? 0
     }
+
     static var apiHash: String {
         if let s = UserDefaults.standard.string(forKey: "tg_api_hash"), !s.isEmpty { return s }
+        let f = fileValues().1
+        if !f.isEmpty { return f }
         return Bundle.main.object(forInfoDictionaryKey: "TdApiHash") as? String ?? ""
     }
+
     static var isConfigured: Bool { apiId > 0 && !apiHash.isEmpty }
+
     static func save(id: String, hash: String) {
-        UserDefaults.standard.set(id.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "tg_api_id")
-        UserDefaults.standard.set(hash.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "tg_api_hash")
+        let i = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let h = hash.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.set(i, forKey: "tg_api_id")
+        UserDefaults.standard.set(h, forKey: "tg_api_hash")
+        UserDefaults.standard.synchronize()
+        // 额外落一份文件到 Documents，UserDefaults 异常时不至于丢
+        let obj: [String: Any] = ["api_id": i, "api_hash": h]
+        if let data = try? JSONSerialization.data(withJSONObject: obj) {
+            try? data.write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        }
     }
 }
 
@@ -249,6 +273,9 @@ final class AuthController: ObservableObject {
     @Published var passwordPrompt: Bool = false
     @Published var isLoggedIn: Bool = false
     @Published var errorMessage: String?
+    @Published var myId: Int64?
+    @Published var myUsername: String?
+    @Published var myDisplayName: String?
 
     private let td = TdClient.shared
     private var cancellables = Set<AnyCancellable>()
@@ -258,54 +285,85 @@ final class AuthController: ObservableObject {
         return docs.appendingPathComponent("tddb").path
     }()
 
-    func boot() {
-        td.start(databaseDirectory: dbDir)
+    private var booted = false
+    private var paramsSent = false
 
+    func boot() {
+        guard !booted else { return }
+        booted = true
+
+        // 修复：先订阅 update，再启动 TDLib；否则启动瞬间的 updateAuthorizationState 可能丢失，
+        // 导致已登录的会话看起来“变回未登录”。
         td.updates
             .sink { [weak self] u in self?.handle(u) }
             .store(in: &cancellables)
 
-        // 发送初始化参数（库、语言、encryption key 可为空）
-        Task {
+        td.start(databaseDirectory: dbDir)
+
+        // 主动轮询授权状态：会话存在 Documents/tddb 里，重启后应直接是 authorizationStateReady
+        Task { [weak self] in
+            guard let self = self else { return }
+            for _ in 0..<600 {
+                if let t = await self.currentAuthorizationState() {
+                    DispatchQueue.main.async { self.apply(t) }
+                }
+                let done = await MainActor.run { self.isLoggedIn }
+                if done { break }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+        }
+
+        Task { [weak self] in
             try? await Task.sleep(nanoseconds: 200_000_000)
-            _ = try? await td.request([
+            _ = try? await self?.td.request([
                 "@type": "setOption",
                 "name": "online",
                 "value": ["@type": "optionValueBoolean", "value": true] as [String: Any]
             ])
-            _ = try? await td.request([
-                "@type": "setOption",
-                "name": "version",
-                "value": ["@type": "optionValueString", "value": "0.1"] as [String: Any]
-            ])
         }
+    }
+
+    private func currentAuthorizationState() async -> String? {
+        guard let r = try? await td.request(["@type": "getAuthorizationState"], timeout: 10),
+              let t = r["@type"] as? String
+        else { return nil }
+        return t
     }
 
     private func handle(_ u: TdUpdate) {
-        if u.type == "updateAuthorizationState",
-           let s = u.raw["authorization_state"] as? [String: Any],
-           let t = s["@type"] as? String {
-            DispatchQueue.main.async {
-                self.state = t
-                switch t {
-                case "authorizationStateWaitTdlibParameters":
-                    Task { await self.sendParameters() }
-                case "authorizationStateWaitPhoneNumber":
-                    self.phoneNumberPrompt = true
-                    self.codePrompt = false; self.passwordPrompt = false
-                case "authorizationStateWaitCode":
-                    self.phoneNumberPrompt = false; self.codePrompt = true
-                case "authorizationStateWaitPassword":
-                    self.passwordPrompt = true
-                case "authorizationStateReady":
-                    self.isLoggedIn = true
-                default: break
-                }
-            }
+        guard u.type == "updateAuthorizationState",
+              let s = u.raw["authorization_state"] as? [String: Any],
+              let t = s["@type"] as? String
+        else { return }
+        DispatchQueue.main.async { self.apply(t) }
+    }
+
+    private func apply(_ t: String) {
+        state = t
+        switch t {
+        case "authorizationStateWaitTdlibParameters":
+            phoneNumberPrompt = false; codePrompt = false; passwordPrompt = false; isLoggedIn = false
+            Task { await self.sendParameters() }
+        case "authorizationStateWaitPhoneNumber":
+            phoneNumberPrompt = true; codePrompt = false; passwordPrompt = false
+        case "authorizationStateWaitCode":
+            phoneNumberPrompt = false; codePrompt = true; passwordPrompt = false
+        case "authorizationStateWaitPassword":
+            passwordPrompt = true
+        case "authorizationStateReady":
+            isLoggedIn = true
+            phoneNumberPrompt = false; codePrompt = false; passwordPrompt = false
+            errorMessage = nil
+            Task { await self.loadMe() }
+        default:
+            break
         }
     }
 
+    @MainActor
     private func sendParameters() async {
+        guard !paramsSent else { return }
+        paramsSent = true
         let apiId = ApiCredentials.apiId
         let apiHash = ApiCredentials.apiHash
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -314,10 +372,14 @@ final class AuthController: ObservableObject {
         let files = docs.appendingPathComponent("tdfiles").path
         try? FileManager.default.createDirectory(atPath: files, withIntermediateDirectories: true)
 
-        _ = try? await td.request([
+        let req: [String: Any] = [
             "@type": "setTdlibParameters",
+            "use_test_dc": false,
             "database_directory": dbPath,
             "files_directory": files,
+            "database_encryption_key": "",
+            "use_file_database": true,
+            "use_chat_info_database": true,
             "use_message_database": true,
             "use_secret_chats": false,
             "api_id": apiId,
@@ -325,26 +387,75 @@ final class AuthController: ObservableObject {
             "system_language_code": "en",
             "device_model": "iPhone",
             "system_version": "iOS",
-            "application_version": "0.1",
-            "enable_storage_optimizer": true
-        ])
+            "application_version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3"
+        ]
+        do {
+            let r = try await td.request(req, timeout: 30)
+            if (r["@type"] as? String) == "error" {
+                let m = r["message"] as? String ?? "TDLib 参数错误"
+                if m.lowercased().contains("already") {
+                    // 重复设置，忽略
+                } else {
+                    paramsSent = false
+                    await MainActor.run { self.errorMessage = m }
+                }
+            }
+        } catch {
+            paramsSent = false
+        }
+    }
+
+    private func loadMe() async {
+        guard let r = try? await td.request(["@type": "getMe"], timeout: 15),
+              (r["@type"] as? String) != "error"
+        else { return }
+        let id = r.int64("id")
+        var uname: String?
+        if let u = r["username"] as? String, !u.isEmpty {
+            uname = u
+        } else if let us = r["usernames"] as? [String: Any],
+                  let active = us["active_usernames"] as? [String], let first = active.first {
+            uname = first
+        }
+        let first = r["first_name"] as? String ?? ""
+        let last = r["last_name"] as? String ?? ""
+        let name = "\(first) \(last)".trimmingCharacters(in: .whitespaces)
+        await MainActor.run {
+            self.myId = id
+            self.myUsername = uname
+            self.myDisplayName = name
+        }
     }
 
     func submitPhone(_ phone: String) async {
-        _ = try? await td.request(["@type": "setAuthenticationPhoneNumber", "phone_number": phone])
+        await MainActor.run { self.errorMessage = nil }
+        do {
+            let r = try await td.request(["@type": "setAuthenticationPhoneNumber",
+                                          "phone_number": phone.trimmingCharacters(in: .whitespacesAndNewlines)])
+            if let m = r["message"] as? String { await MainActor.run { self.errorMessage = m } }
+        } catch {
+            await MainActor.run { self.errorMessage = error.localizedDescription }
+        }
     }
 
     func submitCode(_ code: String) async {
-        let r = try? await td.request(["@type": "checkAuthenticationCode", "code": code])
-        if let m = r?["message"] as? String {
-            await MainActor.run { self.errorMessage = m }
+        await MainActor.run { self.errorMessage = nil }
+        do {
+            let r = try await td.request(["@type": "checkAuthenticationCode",
+                                          "code": code.trimmingCharacters(in: .whitespacesAndNewlines)])
+            if let m = r["message"] as? String { await MainActor.run { self.errorMessage = m } }
+        } catch {
+            await MainActor.run { self.errorMessage = error.localizedDescription }
         }
     }
 
     func submitPassword(_ pw: String) async {
-        let r = try? await td.request(["@type": "checkAuthenticationPassword", "password": pw])
-        if let m = r?["message"] as? String {
-            await MainActor.run { self.errorMessage = m }
+        await MainActor.run { self.errorMessage = nil }
+        do {
+            let r = try await td.request(["@type": "checkAuthenticationPassword", "password": pw])
+            if let m = r["message"] as? String { await MainActor.run { self.errorMessage = m } }
+        } catch {
+            await MainActor.run { self.errorMessage = error.localizedDescription }
         }
     }
 }

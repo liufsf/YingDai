@@ -30,6 +30,8 @@ struct LinkMessage: Identifiable {
     let fileSize: Int64?
     let fileId: Int?
     let isProtected: Bool
+    let canForward: Bool
+    let canCopy: Bool
 
     var dateString: String {
         let f = DateFormatter()
@@ -39,6 +41,7 @@ struct LinkMessage: Identifiable {
     }
     var displayText: String { text.isEmpty ? caption : text }
     var hasMedia: Bool { fileId != nil }
+    var canForwardDirectly: Bool { canForward || canCopy }
 }
 
 struct FetchedLinkMessage {
@@ -46,8 +49,17 @@ struct FetchedLinkMessage {
     let chatId: Int64
     let chatTitle: String
     let messages: [LinkMessage]
+    let rawMessages: [[String: Any]]
 
     var mediaMessages: [LinkMessage] { messages.filter { $0.fileId != nil } }
+}
+
+// MARK: - 转发结果
+
+struct ForwardOutcome {
+    let mode: String        // 直接转发 / 复制 / 重传
+    let detail: String
+    let count: Int
 }
 
 // MARK: - JSON 辅助
@@ -62,5 +74,16 @@ extension Dictionary where Key == String, Value == Any {
         if let n = self[k] as? NSNumber { return n.int32Value }
         if let s = self[k] as? String, let v = Int32(s) { return v }
         return nil
+    }
+    func bool(_ k: String) -> Bool? {
+        if let b = self[k] as? Bool { return b }
+        if let n = self[k] as? NSNumber { return n.boolValue }
+        return nil
+    }
+    func dict(_ k: String) -> [String: Any]? {
+        self[k] as? [String: Any]
+    }
+    func array(_ k: String) -> [[String: Any]]? {
+        self[k] as? [[String: Any]]
     }
 }
