@@ -30,8 +30,9 @@ targets:
         TD_API_ID: "$(TD_API_ID)"
         TD_API_HASH: "$(TD_API_HASH)"
     dependencies:
-      - framework: Vendor/TDLib/tdjson.xcframework
-        embed: false
+      - framework: Vendor/TDLib/libtdjson.xcframework
+        embed: true
+        codeSign: true
 schemes:
   TgArchiver:
     build:
