@@ -1,0 +1,112 @@
+name: Build TgArchiver IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [tg-archiver]
+    paths:
+      - 'TgArchiver/**'
+      - 'project-tgarchiver.yml'
+      - '.github/workflows/tgarchiver.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+
+      - name: Install tools
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          brew list gperf >/dev/null 2>&1 || brew install gperf
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Cache TDLib build
+        id: tdcache
+        uses: actions/cache@v4
+        with:
+          path: Vendor/TDLib
+          key: tdlib-ios-${{ runner.os }}-1.8.0
+
+      - name: Build TDLib for iOS
+        if: steps.tdcache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/tdlib/td.git td-src
+          cd td-src
+          mkdir -p build
+          cd build
+          # 官方 iOS 构建：CMake + 生成 tdjson.xcframework
+          cmake -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_XCODE_ATTRIBUTE_ONLY_ACTIVE_ARCH=NO \
+                -DTD_ENABLE_IOS=ON \
+                -DTD_ENABLE_LOCAL=OFF \
+                -DOPENSSL_ROOT_DIR=/usr/lib \
+                .. || true
+          # 使用官方提供的 ios 构建脚本（generate_xcode_project + make ios）
+          cd ..
+          ls
+          # 备选：官方 make ios 需要先 cmake 配置
+          cmake -B build-ios -G Xcode \
+                -DCMAKE_SYSTEM_NAME=iOS \
+                -DCMAKE_OSX_ARCHITECTURES=arm64 \
+                -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DTD_ENABLE_DOTNET=OFF \
+                -DTD_ENABLE_JNI=OFF \
+                -DTD_ENABLE_DART=OFF \
+                -DTD_ENABLE_JSON=ON \
+                .
+          cmake --build build-ios --config Release --target tdjson -- -quiet || \
+          cmake --build build-ios --config Release -- -quiet
+          find build-ios -name "*.a" -o -name "*.dylib" -o -name "tdjson*" | head -30
+
+      - name: Package tdjson xcframework
+        run: |
+          set -e
+          ls -la
+          find . -name "tdjson*" -maxdepth 4 | head -20
+          # 如果已有 xcframework（来自缓存）就直接用
+          if [ ! -d Vendor/TDLib/tdjson.xcframework ]; then
+            echo "需要手动打包 xcframework，检查产物"
+            find build-ios -name "libtdjson*" | head
+          fi
+          ls -la Vendor/TDLib 2>/dev/null || true
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project-tgarchiver.yml
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build unsigned device archive
+        run: |
+          set -o pipefail
+          xcodebuild -project TgArchiver.xcodeproj -scheme TgArchiver -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath build/TgArchiver.xcarchive CODE_SIGNING_ALLOWED=NO archive | tee device-build.log
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/TgArchiver.xcarchive/Products/Applications/TgArchiver.app dist/Payload/
+          cd dist
+          ditto -c -k --keepParent Payload TgArchiver-0.1.0-unsigned.ipa
+          shasum -a 256 TgArchiver-0.1.0-unsigned.ipa > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: TgArchiver-unsigned
+          path: |
+            dist/*.ipa
+            dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: '*-build.log'

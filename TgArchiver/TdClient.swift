@@ -1,0 +1,328 @@
+//
+//  TdClient.swift
+//  TgChannelArchiver
+//
+//  TDLib 的 C/JSON 桥接层。通过 tdjson 的同步 API 收发 JSON 字符串。
+//  TDLib 的 client_id 是 int32，请求用 td_send，回复通过 td_receive 轮询得到。
+//
+
+import Foundation
+import Combine
+
+// MARK: - C API 声明（libtdjson）
+
+@_silgen_name("td_json_client_create")
+func td_json_client_create() -> UnsafeMutableRawPointer?
+
+@_silgen_name("td_json_client_send")
+func td_json_client_send(_ client: UnsafeMutableRawPointer, _ query: UnsafePointer<CChar>)
+
+@_silgen_name("td_json_client_receive")
+func td_json_client_receive(_ client: UnsafeMutableRawPointer, _ timeout: Double) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("td_json_client_execute")
+func td_json_client_execute(_ client: UnsafeMutableRawPointer?, _ query: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("td_json_client_destroy")
+func td_json_client_destroy(_ client: UnsafeMutableRawPointer)
+
+@_silgen_name("td_set_log_message_callback")
+func td_set_log_message_callback(_ max_verbosity_level: Int32, _ callback: @convention(c) (Int32, UnsafePointer<CChar>?) -> Void)
+
+// MARK: - 错误
+
+enum TdError: LocalizedError {
+    case notReady
+    case timeout
+    case backend(message: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notReady: return "TDLib 尚未就绪"
+        case .timeout: return "请求超时"
+        case .backend(let m): return m
+        }
+    }
+}
+
+struct TdUpdate {
+    let type: String
+    let raw: [String: Any]
+}
+
+// MARK: - 客户端
+
+final class TdClient: ObservableObject {
+
+    static let shared = TdClient()
+
+    private var client: UnsafeMutableRawPointer?
+    private let queue = DispatchQueue(label: "best.liu.tgarchiver.td", qos: .utility)
+    private var running = false
+    private var pollThread: Thread?
+    private let lock = NSLock()
+
+    // 收到「请求回复」时按 @extra 匹配的 continuation
+    private var pending: [String: CheckedContinuation<[String: Any], Error>] = [:]
+    // 收到非请求类 update 时广播
+    let updates = PassthroughSubject<TdUpdate, Never>()
+
+    @Published var state = "waitingForParameters"
+
+    private init() {}
+
+    // MARK: 启动
+
+    func start(databaseDirectory: String) {
+        lock.lock()
+        if client != nil { lock.unlock(); return }
+        let c = td_json_client_create()
+        client = c
+        lock.unlock()
+
+        guard c != nil else {
+            DispatchQueue.main.async { self.state = "failedToCreateClient" }
+            return
+        }
+
+        // 设置较高日志级别，但只输出 error 以上，避免刷屏
+        _ = execute([
+            "@type": "setLogVerbosityLevel",
+            "new_verbosity_level": 1
+        ])
+
+        // 数据库目录：TDLib 需要可写目录
+        let db = databaseDirectory
+        try? FileManager.default.createDirectory(atPath: db, withIntermediateDirectories: true)
+
+        // 关键：异步启动 TD 的 update 循环线程
+        running = true
+        let t = Thread { [weak self] in self?.receiveLoop() }
+        t.name = "td-receive"
+        t.stackSize = 1 << 20
+        t.start()
+        pollThread = t
+
+        // 发送 setTdlibParameters 之后等 TDLib 自己推进
+        // 参数在 configure() 里按需发
+    }
+
+    private func receiveLoop() {
+        while running {
+            let resp = td_json_client_receive(client, 0.5)
+            guard let r = resp else { continue }
+            defer { td_json_client_free(r) }
+            let str = String(cString: r)
+            guard let data = str.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = obj["@type"] as? String
+            else { continue }
+
+            if let extra = obj["@extra"] as? String {
+                lock.lock()
+                let cont = pending.removeValue(forKey: extra)
+                lock.unlock()
+                if let cont = cont {
+                    cont.resume(returning: obj)
+                    continue
+                }
+            }
+
+            // 普通 update
+            if type.hasPrefix("update") {
+                DispatchQueue.main.async {
+                    if type == "updateAuthorizationState", let s = obj["authorization_state"] as? [String: Any],
+                       let st = s["@type"] as? String {
+                        self.state = st
+                    }
+                }
+                updates.send(TdUpdate(type: type, raw: obj))
+            } else if type == "error" {
+                // 无 @extra 的错误，记录但不崩溃
+                #if DEBUG
+                print("[TD] error:", obj["message"] ?? "")
+                #endif
+            }
+        }
+    }
+
+    private func td_json_client_free(_ p: UnsafeMutablePointer<CChar>) {
+        free(p)
+    }
+
+    // MARK: 发送与等待
+
+    @discardableResult
+    private func execute(_ obj: [String: Any]) -> [String: Any]? {
+        guard let c = client,
+              let data = try? JSONSerialization.data(withJSONObject: obj),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        let resp = str.withCString { td_json_client_execute(c, $0) }
+        guard let r = resp else { return nil }
+        defer { free(r) }
+        let out = String(cString: r)
+        return (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
+    }
+
+    /// 异步请求：分配 @extra，等待回复
+    func request(_ raw: [String: Any], timeout: TimeInterval = 60) async throws -> [String: Any] {
+        var obj = raw
+        let extra = UUID().uuidString
+        obj["@extra"] = extra
+
+        guard let c = client,
+              let data = try? JSONSerialization.data(withJSONObject: obj),
+              let str = String(data: data, encoding: .utf8)
+        else { throw TdError.notReady }
+
+        return try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            pending[extra] = cont
+            lock.unlock()
+
+            queue.async { [weak self] in
+                guard let c = self?.client else { return }
+                str.withCString { td_json_client_send(c, $0) }
+            }
+
+            // 超时兜底
+            queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                self?.lock.lock()
+                if let c = self?.pending.removeValue(forKey: extra) {
+                    self?.lock.unlock()
+                    c.resume(throwing: TdError.timeout)
+                } else {
+                    self?.lock.unlock()
+                }
+            }
+        }
+    }
+
+    // MARK: 便捷方法
+
+    func isAuthorized() async -> Bool {
+        do {
+            let r = try await request(["@type": "getAuthorizationState"], timeout: 10)
+            return (r["@type"] as? String) == "authorizationStateReady"
+        } catch { return false }
+    }
+
+    func close() async {
+        running = false
+        lock.lock()
+        let c = client
+        client = nil
+        lock.unlock()
+        if let c = c { td_json_client_destroy(c) }
+    }
+}
+
+// MARK: - 授权流程辅助
+
+final class AuthController: ObservableObject {
+
+    @Published var state: String = "waitingForParameters"
+    @Published var phoneNumberPrompt: Bool = false
+    @Published var codePrompt: Bool = false
+    @Published var passwordPrompt: Bool = false
+    @Published var isLoggedIn: Bool = false
+    @Published var errorMessage: String?
+
+    private let td = TdClient.shared
+    private var cancellables = Set<AnyCancellable>()
+
+    private let dbDir: String = {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("tddb").path
+    }()
+
+    func boot() {
+        td.start(databaseDirectory: dbDir)
+
+        td.updates
+            .sink { [weak self] u in self?.handle(u) }
+            .store(in: &cancellables)
+
+        // 发送初始化参数（库、语言、encryption key 可为空）
+        Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            _ = try? await td.request([
+                "@type": "setOption",
+                "name": "online",
+                "value": ["@type": "optionValueBoolean", "value": true] as [String: Any]
+            ])
+            _ = try? await td.request([
+                "@type": "setOption",
+                "name": "version",
+                "value": ["@type": "optionValueString", "value": "0.1"] as [String: Any]
+            ])
+        }
+    }
+
+    private func handle(_ u: TdUpdate) {
+        if u.type == "updateAuthorizationState",
+           let s = u.raw["authorization_state"] as? [String: Any],
+           let t = s["@type"] as? String {
+            DispatchQueue.main.async {
+                self.state = t
+                switch t {
+                case "authorizationStateWaitTdlibParameters":
+                    Task { await self.sendParameters() }
+                case "authorizationStateWaitPhoneNumber":
+                    self.phoneNumberPrompt = true
+                    self.codePrompt = false; self.passwordPrompt = false
+                case "authorizationStateWaitCode":
+                    self.phoneNumberPrompt = false; self.codePrompt = true
+                case "authorizationStateWaitPassword":
+                    self.passwordPrompt = true
+                case "authorizationStateReady":
+                    self.isLoggedIn = true
+                default: break
+                }
+            }
+        }
+    }
+
+    private func sendParameters() async {
+        let apiId = Bundle.main.object(forInfoDictionaryKey: "TdApiId") as? String ?? "0"
+        let apiHash = Bundle.main.object(forInfoDictionaryKey: "TdApiHash") as? String ?? ""
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dbPath = docs.appendingPathComponent("tddb").path
+        try? FileManager.default.createDirectory(atPath: dbPath, withIntermediateDirectories: true)
+        let files = docs.appendingPathComponent("tdfiles").path
+        try? FileManager.default.createDirectory(atPath: files, withIntermediateDirectories: true)
+
+        _ = try? await td.request([
+            "@type": "setTdlibParameters",
+            "database_directory": dbPath,
+            "files_directory": files,
+            "use_message_database": true,
+            "use_secret_chats": false,
+            "api_id": Int(apiId) ?? 0,
+            "api_hash": apiHash,
+            "system_language_code": "en",
+            "device_model": "iPhone",
+            "system_version": "iOS",
+            "application_version": "0.1",
+            "enable_storage_optimizer": true
+        ])
+    }
+
+    func submitPhone(_ phone: String) async {
+        _ = try? await td.request(["@type": "setAuthenticationPhoneNumber", "phone_number": phone])
+    }
+
+    func submitCode(_ code: String) async {
+        let r = try? await td.request(["@type": "checkAuthenticationCode", "code": code])
+        if let m = r?["message"] as? String {
+            await MainActor.run { self.errorMessage = m }
+        }
+    }
+
+    func submitPassword(_ pw: String) async {
+        let r = try? await td.request(["@type": "checkAuthenticationPassword", "password": pw])
+        if let m = r?["message"] as? String {
+            await MainActor.run { self.errorMessage = m }
+        }
+    }
+}
