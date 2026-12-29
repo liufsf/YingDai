@@ -167,6 +167,17 @@ final class ArchiveEngine {
 
     // MARK: 受限内容：先复用文件引用快速发送，被拒再下载重传
 
+    private enum SendError: LocalizedError {
+        case rejected(String)
+        case indeterminate(String)
+        var errorDescription: String? {
+            switch self {
+            case .rejected(let m): return m
+            case .indeterminate(let m): return m
+            }
+        }
+    }
+
     private func reupload(fetched: FetchedLinkMessage,
                           savedId: Int64,
                           progress: @escaping (String) -> Void) async throws -> ForwardOutcome {
@@ -186,16 +197,25 @@ final class ArchiveEngine {
                 try await sendUploaded(content: content, savedId: savedId, label: label,
                                        waitSeconds: 120, progress: progress)
                 sentCount += 1
+            } catch let e as SendError {
+                switch e {
+                case .indeterminate(let why):
+                    throw LinkError.forwardFailed("\(why)；为避免重复发送，请先到收藏夹核对，确认没有收到再重试。")
+                case .rejected(let why):
+                    fastDone = false
+                    fastNote = why
+                    remaining = Array(messages[idx...])
+                }
             } catch {
                 fastDone = false
                 fastNote = error.localizedDescription
                 remaining = Array(messages[idx...])
-                break
             }
+            if !fastDone { break }
         }
         if fastDone {
             return ForwardOutcome(mode: "快速复制",
-                                  detail: "复用原文件直接发送成功（共 \(sentCount) 条）；收藏夹里显示为你本人发送的消息，不带原帖来源；未下载文件。",
+                                  detail: "复用原文件直接发送成功（共 \(sentCount) 条），并已核对收藏夹历史确认；收藏夹里显示为你本人发送的消息，不带原帖来源；未下载文件。",
                                   count: sentCount)
         }
 
@@ -223,7 +243,7 @@ final class ArchiveEngine {
             sentCount += 1
         }
 
-        let note = total == 1 ? "受限内容已通过下载后重新上传保存到收藏夹" : "受限内容共 \(sentCount) 条已下载后重新上传到收藏夹"
+        let note = total == 1 ? "受限内容已通过下载后重新上传保存到收藏夹，并已核对收藏夹历史确认" : "受限内容共 \(sentCount) 条已下载后重新上传到收藏夹，并已核对收藏夹历史确认"
         return ForwardOutcome(mode: "下载后重新上传",
                               detail: "\(note)；快速复制未成功（\(fastNote)）。在收藏夹里显示为你本人发送的消息，不带原帖来源。",
                               count: sentCount)
@@ -234,6 +254,8 @@ final class ArchiveEngine {
         return ["@type": "inputFileId", "id": fid]
     }
 
+    /// 发送并独立确认：不信任 sendMessage 返回的即时状态；
+    /// 轮询 getMessage，发送态消失后还要在收藏夹历史里查到这条消息，并稳定 2 秒才算成功。
     private func sendUploaded(content: [String: Any], savedId: Int64, label: String,
                               waitSeconds: Int, progress: @escaping (String) -> Void) async throws {
         let r = try await td.requestChecked([
@@ -246,26 +268,56 @@ final class ArchiveEngine {
             "input_message_content": content
         ], timeout: 120)
         guard r["@type"] as? String == "message", let sid = r.int64("id"), r.int64("chat_id") == savedId else {
-            throw LinkError.forwardFailed("发送未被受理")
+            throw SendError.rejected("发送未被受理")
         }
         if let failed = failedState(r) {
-            throw LinkError.forwardFailed("发送失败：\(failed)")
+            throw SendError.rejected("发送失败：\(failed)")
         }
-        var done = false
-        for _ in 0..<waitSeconds {
-            if r.dict("sending_state") == nil || r["sending_state"] is NSNull { done = true; break }
+
+        var everReadable = false
+        var stableSince: Date? = nil
+        let deadline = Date().addingTimeInterval(TimeInterval(waitSeconds))
+        while Date() < deadline {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard let cur = try? await td.request(["@type": "getMessage", "chat_id": savedId, "message_id": sid], timeout: 15) else { continue }
-            if let failed = failedState(cur) {
-                throw LinkError.forwardFailed("发送失败：\(failed)")
+            guard let cur = try? await td.request(["@type": "getMessage", "chat_id": savedId, "message_id": sid], timeout: 15) else {
+                stableSince = nil
+                continue
             }
-            if cur.dict("sending_state") == nil || cur["sending_state"] is NSNull { done = true; break }
-            progress("\(label)发送中…")
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            if let failed = failedState(cur) {
+                throw SendError.rejected("发送失败：\(failed)")
+            }
+            let st = cur["sending_state"]
+            let pending = st != nil && !(st is NSNull)
+            if pending {
+                stableSince = nil
+                progress("\(label)发送中…")
+                continue
+            }
+            // 发送态已消失：再查收藏夹历史，确认这条消息真的在服务端列表里
+            guard let hist = try? await td.request(["@type": "getChatHistory", "chat_id": savedId,
+                                                    "from_message_id": sid, "offset": 0, "limit": 5,
+                                                    "only_local": false], timeout: 15),
+                  let list = hist["messages"] as? [[String: Any]],
+                  let found = list.first(where: { $0.int64("id") == sid }) else {
+                stableSince = nil
+                continue
+            }
+            if let failed = failedState(found) {
+                throw SendError.rejected("发送失败：\(failed)")
+            }
+            everReadable = true
+            if let since = stableSince {
+                if Date().timeIntervalSince(since) >= 2 {
+                    return
+                }
+            } else {
+                stableSince = Date()
+            }
         }
-        if !done {
-            throw LinkError.forwardFailed("发送等待超时；请到收藏夹核对是否已出现")
+        if everReadable {
+            throw SendError.indeterminate("发送状态尚未稳定，无法确认已经到达收藏夹")
         }
+        throw SendError.indeterminate("等待超时，无法确认消息是否已发送")
     }
 
     private func failedState(_ msg: [String: Any]) -> String? {
