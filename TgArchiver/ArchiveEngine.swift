@@ -62,7 +62,7 @@ final class ArchiveEngine: ObservableObject {
                 guard !seen.contains(chatId) else { continue }
                 seen.insert(chatId)
                 if let ch = try? await chatInfo(chatId) {
-                    if let ch = ch { result.append(ch) }
+                    result.append(ch)
                 }
             }
 
@@ -177,7 +177,7 @@ final class ArchiveEngine: ObservableObject {
 
         // 写 JSONL
         let jsonl = folder.appendingPathComponent("messages.jsonl")
-        if let data = try? messages.map({ JSONEncoder().encode($0) }).reduce(Data(), { $0 + $1 + Data("\n".utf8) }) {
+        if let data = try? messages.map({ try JSONEncoder().encode($0) }).reduce(Data(), { $0 + $1 + Data("\n".utf8) }) {
             try? data.write(to: jsonl)
         }
 

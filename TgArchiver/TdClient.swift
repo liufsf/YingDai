@@ -108,8 +108,9 @@ final class TdClient: ObservableObject {
     }
 
     private func receiveLoop() {
+        guard let c = client else { return }
         while running {
-            let resp = td_json_client_receive(client, 0.5)
+            let resp = td_json_client_receive(c, 0.5)
             guard let r = resp else { continue }
             let str = String(cString: r)
             guard let data = str.data(using: .utf8),

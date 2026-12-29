@@ -52,7 +52,7 @@ struct DownloadTask: Identifiable, Equatable {
     let messageId: Int64
     let fileId: Int
     let fileName: String
-    let totalSize: Int64
+    var totalSize: Int64
     var downloaded: Int64
     var state: TaskState
     var localPath: String?
