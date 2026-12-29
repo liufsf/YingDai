@@ -4,12 +4,12 @@
 //
 
 import SwiftUI
+import UIKit
 
-// MARK: - 主入口
+// MARK: - 根视图
 
 struct ContentView: View {
     @StateObject private var auth = AuthController()
-    @ObservedObject private var engine = ArchiveEngine.shared
     @State private var configured = ApiCredentials.isConfigured
 
     var body: some View {
@@ -17,7 +17,7 @@ struct ContentView: View {
             if !configured {
                 ApiSetupView { configured = true }
             } else if auth.isLoggedIn {
-                ChannelListView(auth: auth)
+                LinkDownloadView()
             } else {
                 LoginFlowView(auth: auth)
             }
@@ -32,7 +32,7 @@ struct ContentView: View {
 // MARK: - 首次设置：api_id / api_hash
 
 struct ApiSetupView: View {
-    var onDone: () -> Void
+    var onDone: () -> Void = {}
     @State private var apiIdText = ""
     @State private var apiHash = ""
 
@@ -47,14 +47,17 @@ struct ApiSetupView: View {
                 Section("API 凭据") {
                     TextField("api_id（纯数字）", text: $apiIdText)
                         .keyboardType(.numberPad)
+                        .autocorrectionDisabled()
                     SecureField("api_hash", text: $apiHash)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
                 }
                 Section {
-                    Button("保存并开始登录") {
+                    Button("保存") {
                         ApiCredentials.save(id: apiIdText, hash: apiHash)
                         onDone()
                     }
-                    .disabled(Int(apiIdText) ?? 0 <= 0 || apiHash.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(Int(apiIdText.trimmingCharacters(in: .whitespaces)) ?? 0 <= 0 || apiHash.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             .navigationTitle("初始设置")
@@ -72,204 +75,234 @@ struct LoginFlowView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 20) {
-                Image(systemName: "tray.and.arrow.down.fill")
-                    .font(.system(size: 56))
-                    .foregroundStyle(.tint)
-                Text("Telegram 频道归档器")
-                    .font(.title2.bold())
-                Text(statusText)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+            Form {
+                Section("状态") {
+                    Text(statusText)
+                        .font(.callout)
+                }
 
                 if auth.phoneNumberPrompt {
-                    TextField("手机号（含国家码，如 +8613800000000）", text: $phone)
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.phonePad)
-                    Button("发送验证码") {
-                        Task { await auth.submitPhone(phone) }
+                    Section("手机号") {
+                        TextField("含国家码，如 +8613800000000", text: $phone)
+                            .keyboardType(.phonePad)
+                            .autocorrectionDisabled()
+                        Button("发送验证码") {
+                            Task { await auth.submitPhone(phone) }
+                        }
+                        .disabled(phone.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
 
                 if auth.codePrompt {
-                    TextField("验证码", text: $code)
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.numberPad)
-                    Button("提交验证码") {
-                        Task { await auth.submitCode(code) }
+                    Section("登录验证码") {
+                        TextField("Telegram 发来的验证码", text: $code)
+                            .keyboardType(.numberPad)
+                            .autocorrectionDisabled()
+                        Button("提交验证码") {
+                            Task { await auth.submitCode(code) }
+                        }
+                        .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
 
                 if auth.passwordPrompt {
-                    SecureField("两步验证密码", text: $password)
-                        .textFieldStyle(.roundedBorder)
-                    Button("提交密码") {
-                        Task { await auth.submitPassword(password) }
+                    Section("两步验证密码") {
+                        SecureField("密码", text: $password)
+                        Button("提交密码") {
+                            Task { await auth.submitPassword(password) }
+                        }
+                        .disabled(password.isEmpty)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
 
-                if let err = auth.errorMessage {
-                    Text(err).font(.caption).foregroundStyle(.red)
+                if let e = auth.errorMessage {
+                    Section {
+                        Text(e).font(.footnote).foregroundStyle(.red)
+                    }
                 }
             }
-            .padding(28)
+            .navigationTitle("登录 Telegram")
         }
     }
 
     private var statusText: String {
         switch auth.state {
+        case "authorizationStateWaitTdlibParameters": return "初始化中…"
         case "authorizationStateWaitPhoneNumber": return "请输入手机号登录"
-        case "authorizationStateWaitCode": return "请输入收到的验证码"
-        case "authorizationStateWaitPassword": return "请输入两步验证密码"
+        case "authorizationStateWaitCode": return "请输入验证码"
+        case "authorizationStateWaitPassword": return "需要两步验证密码"
         case "authorizationStateReady": return "已登录"
-        default: return "正在初始化…"
+        default: return "等待中…"
         }
     }
 }
 
-// MARK: - 频道列表
+// MARK: - 链接下载主界面
 
-struct ChannelListView: View {
-    @ObservedObject var auth: AuthController
-    @StateObject private var vm = ChannelListViewModel()
+struct LinkDownloadView: View {
+    @StateObject private var vm = LinkDownloadViewModel()
+    @State private var showSettings = false
 
     var body: some View {
         NavigationStack {
-            Group {
-                if vm.loading && vm.channels.isEmpty {
-                    ProgressView("正在加载频道…")
-                } else if vm.channels.isEmpty {
-                    ContentUnavailableView("没有频道", systemImage: "tray",
-                                           description: Text("请先加入一些频道，或点右上角手动解析"))
-                } else {
-                    List(vm.channels) { ch in
-                        NavigationLink(destination: ChannelDetailView(channel: ch)) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(ch.displayName).font(.body)
-                                Text(ch.handle).font(.caption).foregroundStyle(.secondary)
+            Form {
+                Section("消息链接") {
+                    TextField("https://t.me/频道名/123", text: $vm.linkText, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    HStack {
+                        Button("粘贴") {
+                            if let s = UIPasteboard.general.string {
+                                vm.linkText = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                        }
+                        Spacer()
+                        Button(vm.fetching ? "解析中…" : "解析") {
+                            Task { await vm.parse() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(vm.fetching || vm.linkText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+
+                if vm.fetching {
+                    Section {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text(vm.status).font(.caption)
+                        }
+                    }
+                }
+
+                if let f = vm.fetched {
+                    Section("消息") {
+                        LabeledContent("频道", value: f.chatTitle.isEmpty ? "id:\(f.chatId)" : f.chatTitle)
+                        ForEach(f.messages) { m in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(m.dateString).font(.caption2).foregroundStyle(.secondary)
+                                if !m.displayText.isEmpty {
+                                    Text(m.displayText).font(.callout).lineLimit(8)
+                                }
+                                if let kind = m.mediaKind {
+                                    Text("\(kind) · \(m.fileName ?? "-") · \(sizeText(m.fileSize))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("无媒体").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    if !f.mediaMessages.isEmpty {
+                        Section {
+                            Button {
+                                Task { await vm.download() }
+                            } label: {
+                                if vm.downloading {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                        Text("下载中 \(Int(vm.progress * 100))%")
+                                    }
+                                } else {
+                                    Label("下载媒体", systemImage: "arrow.down.circle")
+                                }
+                            }
+                            .disabled(vm.downloading)
+                            if vm.downloading {
+                                ProgressView(value: vm.progress)
+                            }
+                        }
+                    } else {
+                        Section {
+                            Text("这条消息没有可下载的媒体").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if !vm.saved.isEmpty {
+                    Section("已保存（「文件」App → 我的 iPhone → 频道归档器）") {
+                        ForEach(vm.saved, id: \.self) { url in
+                            ShareLink(item: url) {
+                                Label(url.lastPathComponent, systemImage: "doc")
                             }
                         }
                     }
-                    .refreshable { await vm.reload() }
+                }
+
+                if let e = vm.error {
+                    Section {
+                        Text(e).font(.caption).foregroundStyle(.red)
+                    }
                 }
             }
-            .navigationTitle("我的频道")
+            .navigationTitle("链接下载")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await vm.reload() }
-                    } label: { Image(systemName: "arrow.clockwise") }
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
             }
-            .task { await vm.reload() }
+            .sheet(isPresented: $showSettings) {
+                ApiSetupView { showSettings = false }
+            }
         }
+    }
+
+    private func sizeText(_ s: Int64?) -> String {
+        guard let s = s, s > 0 else { return "大小未知" }
+        return ByteCountFormatter.string(fromByteCount: s, countStyle: .file)
     }
 }
 
 @MainActor
-final class ChannelListViewModel: ObservableObject {
-    @Published var channels: [Channel] = []
-    @Published var loading = false
-
-    func reload() async {
-        loading = true
-        defer { loading = false }
-        do {
-            channels = try await ArchiveEngine.shared.loadChannels()
-        } catch {
-            // 失败保留旧数据
-        }
-    }
-}
-
-// MARK: - 频道详情 / 归档
-
-struct ChannelDetailView: View {
-    let channel: Channel
-    @StateObject private var vm = ChannelDetailViewModel()
-    @ObservedObject private var engine = ArchiveEngine.shared
-
-    var body: some View {
-        List {
-            Section("频道信息") {
-                LabeledContent("名称", value: channel.displayName)
-                LabeledContent("标识", value: channel.handle)
-                LabeledContent("成员", value: "\(channel.memberCount)")
-                if channel.isPrivate {
-                    Text("私密频道（仅成员可见）").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-
-            Section("归档") {
-                Stepper("消息条数上限：\(vm.limit)", value: $vm.limit, in: 50...5000, step: 50)
-                Toggle("同时下载媒体文件", isOn: $vm.downloadMedia)
-                Button {
-                    Task { await vm.start(channel: channel) }
-                } label: {
-                    Label(vm.running ? "归档中…" : "开始归档", systemImage: "arrow.down.circle")
-                }
-                .disabled(vm.running)
-
-                if !vm.progress.isEmpty {
-                    Text(vm.progress).font(.caption).foregroundStyle(.secondary)
-                }
-                if let err = vm.error {
-                    Text(err).font(.caption).foregroundStyle(.red)
-                }
-            }
-
-            if !engine.tasks.isEmpty {
-                Section("下载任务") {
-                    ForEach(engine.tasks.prefix(20)) { task in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(task.fileName).font(.caption).lineLimit(1)
-                                Spacer()
-                                Text(task.state.rawValue).font(.caption2).foregroundStyle(.secondary)
-                            }
-                            if task.state == .running {
-                                ProgressView(value: task.progress)
-                            }
-                            if let e = task.error {
-                                Text(e).font(.caption2).foregroundStyle(.red)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle(channel.displayName)
-        .onAppear { vm.syncPrevious(channel: channel) }
-    }
-}
-
-@MainActor
-final class ChannelDetailViewModel: ObservableObject {
-    @Published var limit = 500
-    @Published var downloadMedia = true
-    @Published var running = false
-    @Published var progress = ""
+final class LinkDownloadViewModel: ObservableObject {
+    @Published var linkText = ""
+    @Published var fetching = false
+    @Published var status = ""
+    @Published var fetched: FetchedLinkMessage?
+    @Published var downloading = false
+    @Published var progress: Double = 0
+    @Published var saved: [URL] = []
     @Published var error: String?
 
-    private var ownerChatId: Int64?
-
-    func syncPrevious(channel: Channel) {
-        ownerChatId = channel.id
+    func parse() async {
+        error = nil
+        saved = []
+        fetched = nil
+        progress = 0
+        guard let link = ArchiveEngine.shared.parseMessageLink(linkText) else {
+            error = LinkError.invalidLink.errorDescription
+            return
+        }
+        fetching = true
+        status = "解析中…"
+        do {
+            let f = try await ArchiveEngine.shared.fetchMessage(link: link) { [weak self] msg in
+                DispatchQueue.main.async { self?.status = msg }
+            }
+            fetched = f
+        } catch {
+            self.error = error.localizedDescription
+        }
+        fetching = false
     }
 
-    func start(channel: Channel) async {
-        running = true
+    func download() async {
+        guard let f = fetched else { return }
+        downloading = true
+        progress = 0
         error = nil
-        progress = "启动中…"
-        await ArchiveEngine.shared.archive(channel: channel, limit: limit,
-                                           downloadMedia: downloadMedia) { msg in
-            DispatchQueue.main.async { self.progress = msg }
+        do {
+            let urls = try await ArchiveEngine.shared.downloadAll(fetched: f) { [weak self] p in
+                DispatchQueue.main.async { self?.progress = p }
+            }
+            saved = urls
+        } catch {
+            self.error = error.localizedDescription
         }
-        running = false
-        if let e = ArchiveEngine.shared.lastError { error = e }
+        downloading = false
     }
 }

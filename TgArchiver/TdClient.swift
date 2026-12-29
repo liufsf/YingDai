@@ -160,6 +160,16 @@ final class TdClient: ObservableObject {
     }
 
     /// 异步请求：分配 @extra，等待回复
+    /// 请求并把 TDLib 的 error 对象转成 throw
+    func requestChecked(_ raw: [String: Any], timeout: TimeInterval = 60) async throws -> [String: Any] {
+        let r = try await request(raw, timeout: timeout)
+        if (r["@type"] as? String) == "error" {
+            let msg = r["message"] as? String ?? "TDLib error \(r["code"] ?? "")"
+            throw TdError.backend(message: msg)
+        }
+        return r
+    }
+
     func request(_ raw: [String: Any], timeout: TimeInterval = 60) async throws -> [String: Any] {
         var obj = raw
         let extra = UUID().uuidString
