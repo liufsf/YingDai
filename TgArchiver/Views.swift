@@ -275,7 +275,7 @@ struct ForwardView: View {
                              ? "会直接转发到当前账号的 Telegram「收藏夹」（Saved Messages），保留原频道来源。"
                              : (f.messages.allSatisfy { $0.canCopy }
                                 ? "会复制到当前账号的 Telegram「收藏夹」，不带原频道来源。"
-                                : "这条内容不允许转发：点按后会下载原始媒体，再用你的账号重新上传到收藏夹（不带原频道来源，显示为你本人发送）。"))
+                                : "这条内容不允许转发：会先尝试复用原文件快速发送到收藏夹（不下载）；如果 Telegram 拒绝，再下载原始媒体重新上传（不带原频道来源，显示为你本人发送）。"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Text("Telegram 单个文件上传上限为 2 GB（普通账号）；受限内容会消耗较多流量。")

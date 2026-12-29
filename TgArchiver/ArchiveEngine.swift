@@ -165,7 +165,7 @@ final class ArchiveEngine {
         return ForwardOutcome(mode: direct ? "转发" : "复制", detail: "Telegram 已受理（共 \(ids.count) 条），请到收藏夹核对。", count: ids.count)
     }
 
-    // MARK: 受限内容：下载后重新上传到收藏夹
+    // MARK: 受限内容：先复用文件引用快速发送，被拒再下载重传
 
     private func reupload(fetched: FetchedLinkMessage,
                           savedId: Int64,
@@ -173,59 +173,99 @@ final class ArchiveEngine {
         let messages = fetched.messages
         let total = messages.count
         var sentCount = 0
-        var uploadDirs: [URL] = []
+        var fastNote = ""
 
+        // 快速通道：用原消息已上传的文件（file_id）直接向收藏夹发新消息，不下载也不重传。
+        var remaining: [LinkMessage] = []
+        var fastDone = true
         for (idx, m) in messages.enumerated() {
+            let label = total > 1 ? "[\(idx + 1)/\(total)] " : ""
+            progress("\(label)尝试快速复制（不下载）…")
+            do {
+                let content = buildContent(message: m, file: quickFile(m))
+                try await sendUploaded(content: content, savedId: savedId, label: label,
+                                       waitSeconds: 120, progress: progress)
+                sentCount += 1
+            } catch {
+                fastDone = false
+                fastNote = error.localizedDescription
+                remaining = Array(messages[idx...])
+                break
+            }
+        }
+        if fastDone {
+            return ForwardOutcome(mode: "快速复制",
+                                  detail: "复用原文件直接发送成功（共 \(sentCount) 条）；收藏夹里显示为你本人发送的消息，不带原帖来源；未下载文件。",
+                                  count: sentCount)
+        }
+
+        // 慢速兜底：下载原始媒体后重新上传。
+        var uploadDirs: [URL] = []
+        defer { for dir in uploadDirs { try? fm.removeItem(at: dir) } }
+        for (off, m) in remaining.enumerated() {
+            let idx = sentCount + off
             let label = total > 1 ? "[\(idx + 1)/\(total)] " : ""
             var localPath: String? = nil
             if let fid = m.fileId {
-                progress("\(label)下载受限媒体…")
+                progress("\(label)快速通道被拒（\(fastNote)），改为下载原始媒体…")
                 let cached = try await downloadToCache(fileId: Int32(fid), label: label, progress: progress)
                 localPath = try prepareUploadFile(cachedPath: cached, name: m.fileName ?? "\(m.messageId).bin", dirs: &uploadDirs)
             }
-            let content = buildUploadContent(message: m, localPath: localPath)
+            let content = buildContent(message: m, file: localPath.map { ["@type": "inputFileLocal", "path": $0] })
             progress("\(label)上传到收藏夹…")
-            let r = try await td.requestChecked([
-                "@type": "sendMessage",
-                "chat_id": savedId,
-                "topic_id": NSNull(),
-                "reply_to": NSNull(),
-                "options": sendOptions(),
-                "reply_markup": NSNull(),
-                "input_message_content": content
-            ], timeout: 120)
-            guard r["@type"] as? String == "message", let sid = r.int64("id"), r.int64("chat_id") == savedId else {
-                throw LinkError.forwardFailed("上传未被受理\(sentCount > 0 ? "（已发送 \(sentCount) 条，请先查看收藏夹）" : "")")
-            }
-            if let failed = failedState(r) {
-                throw LinkError.forwardFailed("上传失败：\(failed)\(sentCount > 0 ? "（已发送 \(sentCount) 条）" : "")")
-            }
-            // 等待异步上传完成
-            var done = false
-            for _ in 0..<3600 {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let cur = try? await td.request(["@type": "getMessage", "chat_id": savedId, "message_id": sid], timeout: 15) else { continue }
-                if let failed = failedState(cur) {
-                    throw LinkError.forwardFailed("上传失败：\(failed)\(sentCount > 0 ? "（此前已发送 \(sentCount) 条）" : "")")
-                }
-                if cur.dict("sending_state") == nil || cur["sending_state"] is NSNull {
-                    done = true
-                    break
-                }
-                progress("\(label)上传中…")
-            }
-            if !done {
-                throw LinkError.forwardFailed("上传等待超时；请到收藏夹核对是否已出现。")
+            do {
+                try await sendUploaded(content: content, savedId: savedId, label: label,
+                                       waitSeconds: 7200, progress: progress)
+            } catch {
+                let tail = sentCount > 0 ? "（此前已发送 \(sentCount) 条，请查看收藏夹）" : ""
+                throw LinkError.forwardFailed("\(error.localizedDescription)\(tail)")
             }
             sentCount += 1
         }
 
-        for dir in uploadDirs { try? fm.removeItem(at: dir) }
-
         let note = total == 1 ? "受限内容已通过下载后重新上传保存到收藏夹" : "受限内容共 \(sentCount) 条已下载后重新上传到收藏夹"
         return ForwardOutcome(mode: "下载后重新上传",
-                              detail: "\(note)；在收藏夹里显示为你本人发送的消息，不带原帖来源。",
+                              detail: "\(note)；快速复制未成功（\(fastNote)）。在收藏夹里显示为你本人发送的消息，不带原帖来源。",
                               count: sentCount)
+    }
+
+    private func quickFile(_ m: LinkMessage) -> [String: Any]? {
+        guard let fid = m.fileId else { return nil }
+        return ["@type": "inputFileId", "id": fid]
+    }
+
+    private func sendUploaded(content: [String: Any], savedId: Int64, label: String,
+                              waitSeconds: Int, progress: @escaping (String) -> Void) async throws {
+        let r = try await td.requestChecked([
+            "@type": "sendMessage",
+            "chat_id": savedId,
+            "topic_id": NSNull(),
+            "reply_to": NSNull(),
+            "options": sendOptions(),
+            "reply_markup": NSNull(),
+            "input_message_content": content
+        ], timeout: 120)
+        guard r["@type"] as? String == "message", let sid = r.int64("id"), r.int64("chat_id") == savedId else {
+            throw LinkError.forwardFailed("发送未被受理")
+        }
+        if let failed = failedState(r) {
+            throw LinkError.forwardFailed("发送失败：\(failed)")
+        }
+        var done = false
+        for _ in 0..<waitSeconds {
+            if r.dict("sending_state") == nil || r["sending_state"] is NSNull { done = true; break }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let cur = try? await td.request(["@type": "getMessage", "chat_id": savedId, "message_id": sid], timeout: 15) else { continue }
+            if let failed = failedState(cur) {
+                throw LinkError.forwardFailed("发送失败：\(failed)")
+            }
+            if cur.dict("sending_state") == nil || cur["sending_state"] is NSNull { done = true; break }
+            progress("\(label)发送中…")
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        if !done {
+            throw LinkError.forwardFailed("发送等待超时；请到收藏夹核对是否已出现")
+        }
     }
 
     private func failedState(_ msg: [String: Any]) -> String? {
@@ -281,14 +321,13 @@ final class ArchiveEngine {
         ["@type": "formattedText", "text": s, "entities": []]
     }
 
-    private func buildUploadContent(message m: LinkMessage, localPath: String?) -> [String: Any] {
-        guard let path = localPath else {
+    private func buildContent(message m: LinkMessage, file: [String: Any]?) -> [String: Any] {
+        guard let lf = file else {
             return ["@type": "inputMessageText",
                     "text": formattedText(m.displayText),
                     "link_preview_options": NSNull(),
                     "clear_draft": false]
         }
-        let lf: [String: Any] = ["@type": "inputFileLocal", "path": path]
         let caption = formattedText(m.caption)
         switch m.contentType {
         case "messagePhoto":
