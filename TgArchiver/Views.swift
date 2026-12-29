@@ -237,7 +237,7 @@ struct ForwardView: View {
                                 HStack {
                                     Text(m.dateString).font(.caption2).foregroundStyle(.secondary)
                                     Spacer()
-                                    Label(m.canForwardDirectly ? "可转发" : "受限·将重传",
+                                    Label(m.canForward ? "可转发" : (m.canCopy ? "允许复制" : "不允许转发"),
                                           systemImage: m.canForwardDirectly ? "arrowshape.turn.up.right" : "lock")
                                         .font(.caption2)
                                         .foregroundStyle(m.canForwardDirectly ? Color.green : Color.orange)
@@ -270,7 +270,7 @@ struct ForwardView: View {
                                 Label("转发到收藏夹", systemImage: "paperplane.fill")
                             }
                         }
-                        .disabled(vm.forwarding || vm.fetching)
+                        .disabled(vm.forwarding || vm.fetching || !(f.messages.allSatisfy { $0.canForward } || f.messages.allSatisfy { $0.canCopy }))
                         Text("会发送到当前账号的 Telegram「收藏夹」（Saved Messages）。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -279,7 +279,7 @@ struct ForwardView: View {
 
                 if let o = vm.outcome {
                     Section("结果") {
-                        Label("已发送到收藏夹（\(o.mode)）", systemImage: "checkmark.circle.fill")
+                        Label("收藏夹请求已受理（\(o.mode)）", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                         Text(o.detail).font(.caption).foregroundStyle(.secondary)
                         Text("打开 Telegram 即可在 Saved Messages / 收藏夹里看到。")

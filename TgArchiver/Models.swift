@@ -8,12 +8,7 @@ import Foundation
 // MARK: - 消息链接
 
 struct MessageLink: Equatable {
-    enum Target: Equatable {
-        case username(String)       // t.me/<username>/<id>
-        case privateChannel(Int64)  // t.me/c/<channel_id>/<id>
-    }
-    let target: Target
-    let messageId: Int64
+    let url: String
 }
 
 // MARK: - 链接解析出的单条消息
