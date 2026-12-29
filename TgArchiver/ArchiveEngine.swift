@@ -7,7 +7,8 @@
 //  转发策略：
 //   1) 普通频道消息：forwardMessages(send_copy=false) 直接转发，保留来源频道。
 //   2) 不可直接转发但可复制（can_be_copied）：forwardMessages(send_copy=true)。
-//   3) 若两者都不允许，不发送。
+//   3) 若两者都不允许（受保护频道）：下载原始媒体后用当前账号重新上传到收藏夹。
+//      在收藏夹里显示为本人发送的消息，不保留原频道来源。
 
 import Foundation
 
@@ -149,8 +150,9 @@ final class ArchiveEngine {
         guard dest.int64("id") == savedId else { throw LinkError.forwardFailed("收藏夹会话不可用") }
         let ids = messages.map { $0.messageId }.sorted()
         let direct = messages.allSatisfy { $0.canForward }
-        guard direct || messages.allSatisfy({ $0.canCopy }) else {
-            throw LinkError.forwardFailed("频道不允许转发或复制，未发送。")
+        let copy = messages.allSatisfy { $0.canCopy }
+        if !direct && !copy {
+            return try await reupload(fetched: fetched, savedId: savedId, progress: progress)
         }
         progress(direct ? "转发到收藏夹…" : "复制到收藏夹…")
         let r = try await td.requestChecked(["@type": "forwardMessages", "chat_id": savedId,
@@ -161,6 +163,176 @@ final class ArchiveEngine {
             throw LinkError.forwardFailed("未收到完整回执；请先查看收藏夹，避免重复发送。")
         }
         return ForwardOutcome(mode: direct ? "转发" : "复制", detail: "Telegram 已受理（共 \(ids.count) 条），请到收藏夹核对。", count: ids.count)
+    }
+
+    // MARK: 受限内容：下载后重新上传到收藏夹
+
+    private func reupload(fetched: FetchedLinkMessage,
+                          savedId: Int64,
+                          progress: @escaping (String) -> Void) async throws -> ForwardOutcome {
+        let messages = fetched.messages
+        let total = messages.count
+        var sentCount = 0
+        var uploadDirs: [URL] = []
+
+        for (idx, m) in messages.enumerated() {
+            let label = total > 1 ? "[\(idx + 1)/\(total)] " : ""
+            var localPath: String? = nil
+            if let fid = m.fileId {
+                progress("\(label)下载受限媒体…")
+                let cached = try await downloadToCache(fileId: Int32(fid), label: label, progress: progress)
+                localPath = try prepareUploadFile(cachedPath: cached, name: m.fileName ?? "\(m.messageId).bin", dirs: &uploadDirs)
+            }
+            let content = buildUploadContent(message: m, localPath: localPath)
+            progress("\(label)上传到收藏夹…")
+            let r = try await td.requestChecked([
+                "@type": "sendMessage",
+                "chat_id": savedId,
+                "topic_id": NSNull(),
+                "reply_to": NSNull(),
+                "options": sendOptions(),
+                "reply_markup": NSNull(),
+                "input_message_content": content
+            ], timeout: 120)
+            guard r["@type"] as? String == "message", let sid = r.int64("id"), r.int64("chat_id") == savedId else {
+                throw LinkError.forwardFailed("上传未被受理\(sentCount > 0 ? "（已发送 \(sentCount) 条，请先查看收藏夹）" : "")")
+            }
+            if let failed = failedState(r) {
+                throw LinkError.forwardFailed("上传失败：\(failed)\(sentCount > 0 ? "（已发送 \(sentCount) 条）" : "")")
+            }
+            // 等待异步上传完成
+            var done = false
+            for _ in 0..<3600 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let cur = try? await td.request(["@type": "getMessage", "chat_id": savedId, "message_id": sid], timeout: 15) else { continue }
+                if let failed = failedState(cur) {
+                    throw LinkError.forwardFailed("上传失败：\(failed)\(sentCount > 0 ? "（此前已发送 \(sentCount) 条）" : "")")
+                }
+                if cur.dict("sending_state") == nil || cur["sending_state"] is NSNull {
+                    done = true
+                    break
+                }
+                progress("\(label)上传中…")
+            }
+            if !done {
+                throw LinkError.forwardFailed("上传等待超时；请到收藏夹核对是否已出现。")
+            }
+            sentCount += 1
+        }
+
+        for dir in uploadDirs { try? fm.removeItem(at: dir) }
+
+        let note = total == 1 ? "受限内容已通过下载后重新上传保存到收藏夹" : "受限内容共 \(sentCount) 条已下载后重新上传到收藏夹"
+        return ForwardOutcome(mode: "下载后重新上传",
+                              detail: "\(note)；在收藏夹里显示为你本人发送的消息，不带原帖来源。",
+                              count: sentCount)
+    }
+
+    private func failedState(_ msg: [String: Any]) -> String? {
+        guard let st = msg.dict("sending_state"),
+              st["@type"] as? String == "messageSendingStateFailed" else { return nil }
+        if let err = st.dict("error") {
+            let code = err.int64("code") ?? 0
+            let text = err["message"] as? String ?? "未知错误"
+            return "\(code) \(text)"
+        }
+        return "Telegram 拒绝了这次上传"
+    }
+
+    private func downloadToCache(fileId: Int32, label: String,
+                                 progress: @escaping (String) -> Void) async throws -> String {
+        var file = try await td.requestChecked([
+            "@type": "downloadFile", "file_id": fileId, "priority": 32,
+            "offset": 0, "limit": 0, "synchronous": false
+        ], timeout: 30)
+        var lastPct = -1
+        for _ in 0..<7200 {
+            let local = file.dict("local") ?? [:]
+            if (local.bool("is_downloading_completed") ?? false),
+               let p = local["path"] as? String, !p.isEmpty, fm.fileExists(atPath: p) {
+                return p
+            }
+            let dl = local.int64("downloaded_size") ?? 0
+            let total = file.int64("size") ?? 0
+            let pct = total > 1024 ? Int(dl * 100 / total) : -1
+            if pct >= 0 {
+                if pct != lastPct { lastPct = pct; progress("\(label)下载受限媒体 \(pct)%") }
+            } else {
+                progress("\(label)下载受限媒体…")
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            file = try await td.requestChecked(["@type": "getFile", "file_id": fileId], timeout: 15)
+        }
+        throw LinkError.downloadFailed("等待下载超时")
+    }
+
+    private func prepareUploadFile(cachedPath: String, name: String, dirs: inout [URL]) throws -> String {
+        let safe = sanitize(name)
+        let dir = fm.temporaryDirectory.appendingPathComponent("tg-up-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        dirs.append(dir)
+        let dest = dir.appendingPathComponent(safe)
+        do { try fm.linkItem(atPath: cachedPath, toPath: dest.path) }
+        catch { try fm.copyItem(atPath: cachedPath, toPath: dest.path) }
+        return dest.path
+    }
+
+    private func formattedText(_ s: String) -> [String: Any] {
+        ["@type": "formattedText", "text": s, "entities": []]
+    }
+
+    private func buildUploadContent(message m: LinkMessage, localPath: String?) -> [String: Any] {
+        guard let path = localPath else {
+            return ["@type": "inputMessageText",
+                    "text": formattedText(m.displayText),
+                    "link_preview_options": NSNull(),
+                    "clear_draft": false]
+        }
+        let lf: [String: Any] = ["@type": "inputFileLocal", "path": path]
+        let caption = formattedText(m.caption)
+        switch m.contentType {
+        case "messagePhoto":
+            return ["@type": "inputMessagePhoto",
+                    "photo": ["@type": "inputPhoto", "photo": lf, "thumbnail": NSNull(),
+                              "video": NSNull(), "added_sticker_file_ids": [Int](),
+                              "width": m.width, "height": m.height],
+                    "caption": caption, "show_caption_above_media": false,
+                    "self_destruct_type": NSNull(), "has_spoiler": false]
+        case "messageVideo":
+            return ["@type": "inputMessageVideo",
+                    "video": ["@type": "inputVideo", "video": lf, "thumbnail": NSNull(),
+                              "cover": NSNull(), "start_timestamp": 0,
+                              "added_sticker_file_ids": [Int](), "duration": m.duration,
+                              "width": m.width, "height": m.height, "supports_streaming": true],
+                    "caption": caption, "show_caption_above_media": false,
+                    "self_destruct_type": NSNull(), "has_spoiler": false]
+        case "messageAnimation":
+            return ["@type": "inputMessageAnimation",
+                    "animation": ["@type": "inputAnimation", "animation": lf, "thumbnail": NSNull(),
+                                  "added_sticker_file_ids": [Int](), "duration": m.duration,
+                                  "width": m.width, "height": m.height],
+                    "caption": caption, "show_caption_above_media": false, "has_spoiler": false]
+        case "messageAudio":
+            return ["@type": "inputMessageAudio",
+                    "audio": ["@type": "inputAudio", "audio": lf, "album_cover_thumbnail": NSNull(),
+                              "duration": m.duration, "title": m.audioTitle, "performer": m.audioPerformer],
+                    "caption": caption]
+        case "messageVoiceNote":
+            return ["@type": "inputMessageVoiceNote",
+                    "voice_note": ["@type": "inputVoiceNote", "voice_note": lf,
+                                   "duration": m.duration, "waveform": m.waveform],
+                    "caption": caption, "self_destruct_type": NSNull()]
+        case "messageVideoNote":
+            return ["@type": "inputMessageVideoNote",
+                    "video_note": ["@type": "inputVideoNote", "video_note": lf, "thumbnail": NSNull(),
+                                   "duration": m.duration, "length": m.width],
+                    "self_destruct_type": NSNull()]
+        default:
+            return ["@type": "inputMessageDocument",
+                    "document": ["@type": "inputDocument", "document": lf, "thumbnail": NSNull(),
+                                 "disable_content_type_detection": false],
+                    "caption": caption]
+        }
     }
 
     private func sendOptions() -> [String: Any] {
@@ -201,6 +373,12 @@ final class ArchiveEngine {
         var name: String?
         var size: Int64?
         var fileId: Int?
+        var duration = 0
+        var width = 0
+        var height = 0
+        var audioTitle = ""
+        var audioPerformer = ""
+        var waveform = ""
 
         func fileInfo(_ obj: [String: Any], fallbackExt: String) {
             guard let f = obj["file"] as? [String: Any],
@@ -226,15 +404,27 @@ final class ArchiveEngine {
                 fileId = Int(id)
                 size = f.int64("size")
                 name = "\(msgId).jpg"
+                width = Int(s.int64("width") ?? 0)
+                height = Int(s.int64("height") ?? 0)
             }
         case "messageVideo":
             caption = textOf(content["caption"])
             kind = "视频"
-            if let v = content["video"] as? [String: Any] { fileInfo(v, fallbackExt: "mp4") }
+            if let v = content["video"] as? [String: Any] {
+                fileInfo(v, fallbackExt: "mp4")
+                duration = Int(v.int64("duration") ?? 0)
+                width = Int(v.int64("width") ?? 0)
+                height = Int(v.int64("height") ?? 0)
+            }
         case "messageAnimation":
             caption = textOf(content["caption"])
             kind = "动图"
-            if let a = content["animation"] as? [String: Any] { fileInfo(a, fallbackExt: "mp4") }
+            if let a = content["animation"] as? [String: Any] {
+                fileInfo(a, fallbackExt: "mp4")
+                duration = Int(a.int64("duration") ?? 0)
+                width = Int(a.int64("width") ?? 0)
+                height = Int(a.int64("height") ?? 0)
+            }
         case "messageDocument":
             caption = textOf(content["caption"])
             kind = "文件"
@@ -242,14 +432,27 @@ final class ArchiveEngine {
         case "messageAudio":
             caption = textOf(content["caption"])
             kind = "音频"
-            if let a = content["audio"] as? [String: Any] { fileInfo(a, fallbackExt: "mp3") }
+            if let a = content["audio"] as? [String: Any] {
+                fileInfo(a, fallbackExt: "mp3")
+                duration = Int(a.int64("duration") ?? 0)
+                audioTitle = a["title"] as? String ?? ""
+                audioPerformer = a["performer"] as? String ?? ""
+            }
         case "messageVoiceNote":
             caption = textOf(content["caption"])
             kind = "语音"
-            if let v = content["voice_note"] as? [String: Any] { fileInfo(v, fallbackExt: "ogg") }
+            if let v = content["voice_note"] as? [String: Any] {
+                fileInfo(v, fallbackExt: "ogg")
+                duration = Int(v.int64("duration") ?? 0)
+                waveform = v["waveform"] as? String ?? ""
+            }
         case "messageVideoNote":
             kind = "圆视频"
-            if let v = content["video_note"] as? [String: Any] { fileInfo(v, fallbackExt: "mp4") }
+            if let v = content["video_note"] as? [String: Any] {
+                fileInfo(v, fallbackExt: "mp4")
+                duration = Int(v.int64("duration") ?? 0)
+                width = Int(v.int64("length") ?? 0)
+            }
         case "messageSticker":
             kind = "贴纸"
             if let s = content["sticker"] as? [String: Any] { fileInfo(s, fallbackExt: "webp") }
@@ -262,7 +465,9 @@ final class ArchiveEngine {
                            text: text, caption: caption,
                            mediaKind: kind, fileName: name, fileSize: size,
                            fileId: fileId, isProtected: isProtected,
-                           canForward: canForward, canCopy: canCopy)
+                           canForward: canForward, canCopy: canCopy,
+                           contentType: type, duration: duration, width: width, height: height,
+                           audioTitle: audioTitle, audioPerformer: audioPerformer, waveform: waveform)
     }
 
     private func sanitize(_ s: String) -> String {

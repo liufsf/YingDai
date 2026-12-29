@@ -270,8 +270,15 @@ struct ForwardView: View {
                                 Label("转发到收藏夹", systemImage: "paperplane.fill")
                             }
                         }
-                        .disabled(vm.forwarding || vm.fetching || !(f.messages.allSatisfy { $0.canForward } || f.messages.allSatisfy { $0.canCopy }))
-                        Text("会发送到当前账号的 Telegram「收藏夹」（Saved Messages）。")
+                        .disabled(vm.forwarding || vm.fetching)
+                        Text(f.messages.allSatisfy { $0.canForward }
+                             ? "会直接转发到当前账号的 Telegram「收藏夹」（Saved Messages），保留原频道来源。"
+                             : (f.messages.allSatisfy { $0.canCopy }
+                                ? "会复制到当前账号的 Telegram「收藏夹」，不带原频道来源。"
+                                : "这条内容不允许转发：点按后会下载原始媒体，再用你的账号重新上传到收藏夹（不带原频道来源，显示为你本人发送）。"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("Telegram 单个文件上传上限为 2 GB（普通账号）；受限内容会消耗较多流量。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

@@ -27,6 +27,13 @@ struct LinkMessage: Identifiable {
     let isProtected: Bool
     let canForward: Bool
     let canCopy: Bool
+    let contentType: String
+    let duration: Int
+    let width: Int
+    let height: Int
+    let audioTitle: String
+    let audioPerformer: String
+    let waveform: String
 
     var dateString: String {
         let f = DateFormatter()
